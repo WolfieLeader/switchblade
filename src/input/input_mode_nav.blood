@@ -53,6 +53,7 @@ priv fn app_handle_mode_nav(mut st: LauncherState, mut vs: LauncherViewState, ho
                 let act = match st.overrides.clip_enter_action {
                     ClipEnterAction.Paste => RowActionKind.PasteClip
                     ClipEnterAction.Copy => RowActionKind.CopyResult
+                    ClipEnterAction.PastePlain => RowActionKind.PastePlainClip
                 }
                 app_exec_clip_action(mut st, host, act, now_ns)
             } else {
