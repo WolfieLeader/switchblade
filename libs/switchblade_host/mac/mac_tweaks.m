@@ -369,7 +369,7 @@ static void keep_awake_tick(void) {
     if (cfg.keep_awake_duration_min > 0) {
         uint64_t limit_ns = (uint64_t)cfg.keep_awake_duration_min * 60uLL * NSEC_PER_SEC;
         if (now >= started && (now - started) >= limit_ns) {
-            (void)switchblade_mac_system_command(SWITCHBLADE_SYS_OP_KEEP_AWAKE_TOGGLE);
+            switchblade_mac_keep_awake_off();
             uint64_t h = atomic_load(&g_tweaks_host);
             if (h != 0uLL) switchblade_desktop_notify_host(h, SWITCHBLADE_MENU_SYSTEM_WAKE);
             return;

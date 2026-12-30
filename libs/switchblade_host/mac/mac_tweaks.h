@@ -25,6 +25,7 @@ void switchblade_mac_tweaks_start(uint64_t host);
 void switchblade_mac_tweaks_stop(void);
 void switchblade_mac_tweaks_on_show(void);
 void switchblade_mac_tweaks_on_keep_awake(bool active);
+void switchblade_mac_keep_awake_off(void);
 uint64_t switchblade_mac_tweaks_toggle_hud(void);
 int32_t switchblade_mac_sysmon_cpu_temp_x10(void);
 
