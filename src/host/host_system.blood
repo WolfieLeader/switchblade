@@ -63,6 +63,11 @@ priv fn host_system_login_item_set(enable: bool) -> LoginItemStatus needs { Syst
     System.login_item_set(enable)
 }
 
+/// Toggle the floating resource HUD pin; Some(true) pinned on, Some(false) alert-only, None when unavailable.
+priv fn host_system_toggle_resource_hud() -> Option<bool> needs { System } {
+    System.toggle_resource_hud()
+}
+
 /// Windows session operation in scripts_win.c (`WB_SYS_OP_*`) for `action`, if any.
 @budget(max_heap_allocs: 0)
 priv fn windows_session_op(action: SystemAction) -> Option<u64> {

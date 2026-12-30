@@ -10,6 +10,7 @@ pub enum WidgetKind {
     Timer,
     NowPlaying,
     Price,
+    System,
     Plugin,
 }
 
@@ -78,6 +79,7 @@ priv fn widget_kind_slug(k: WidgetKind) -> str {
         WidgetKind.Timer => "timer",
         WidgetKind.NowPlaying => "now_playing",
         WidgetKind.Price => "price",
+        WidgetKind.System => "system",
         WidgetKind.Plugin => "plugin",
     }
 }
@@ -91,6 +93,7 @@ priv fn widget_kind_from_slug(s: str) -> Option<WidgetKind> {
     else if low == "opencode" || low == "chat" || low == "ask" { Option<WidgetKind>.Some(WidgetKind.OpenCode) }
     else if low == "timer" || low == "timers" || low == "countdown" || low == "pomodoro" { Option<WidgetKind>.Some(WidgetKind.Timer) }
     else if low == "now_playing" || low == "nowplaying" || low == "media" || low == "music" { Option<WidgetKind>.Some(WidgetKind.NowPlaying) }
+    else if low == "system" || low == "sysmon" || low == "monitor" { Option<WidgetKind>.Some(WidgetKind.System) }
     else { Option<WidgetKind>.None }
 }
 
@@ -103,6 +106,7 @@ priv fn widget_kind_title(k: WidgetKind) -> str {
         WidgetKind.Timer => "Live Timer",
         WidgetKind.NowPlaying => "Now Playing",
         WidgetKind.Price => "Price",
+        WidgetKind.System => "System Monitor",
         WidgetKind.Plugin => "Plugin",
     }
 }
@@ -116,6 +120,7 @@ priv fn widget_kind_desc(k: WidgetKind) -> str {
         WidgetKind.Timer => "Active countdown with one-click Pause",
         WidgetKind.NowPlaying => "Current track with Play / Pause",
         WidgetKind.Price => "Type a stock or crypto symbol above to change it",
+        WidgetKind.System => "Live CPU, temperature, memory and network",
         WidgetKind.Plugin => "Live card from an installed plugin",
     }
 }
@@ -129,6 +134,7 @@ priv fn widget_kind_symbol(k: WidgetKind) -> str {
         WidgetKind.Timer => "timer",
         WidgetKind.NowPlaying => "music.note",
         WidgetKind.Price => PRICE_ICON,
+        WidgetKind.System => "cpu",
         WidgetKind.Plugin => EXT_DEFAULT_SYMBOL,
     }
 }
@@ -143,6 +149,7 @@ pub fn WidgetConfig.default_config() -> WidgetConfig {
             WidgetSlot { kind: WidgetKind.Timer, enabled: true },
             WidgetSlot { kind: WidgetKind.NowPlaying, enabled: true },
             WidgetSlot { kind: WidgetKind.Price, enabled: false },
+            WidgetSlot { kind: WidgetKind.System, enabled: false },
         ],
     }
 }
@@ -274,6 +281,41 @@ pub fn WidgetConfig.decode_tsv(raw: str) -> WidgetConfig {
             }
         }
         WidgetConfig { slots, price_symbol: symbol }
+    }
+}
+
+priv fn build_system_widget(m: SysMonState) -> ActiveWidget {
+    if !m.ready {
+        return ActiveWidget {
+            kind: WidgetKind.System,
+            symbol: "cpu",
+            title: "System",
+            detail: "Sampling…",
+            icon_ink: Ink.Accent,
+        }
+    }
+    let cpu = if m.cpu_hist.len() > 0 { "${m.cpu_x10 / 10}%" } else { "—" }
+    let badge = if m.cpu_temp_x10 >= 0 { "${m.cpu_temp_x10 / 10}°" } else { "" }
+    let mem = if m.mem_total > 0 { sysmon_fmt_mem(m.mem_used) } else { "—" }
+    let net = if m.rx_hist.len() > 0 { "↓ ${sysmon_fmt_rate(m.rx_bps)}" } else { "" }
+    let trail = if m.tx_hist.len() > 0 { "↑ ${sysmon_fmt_rate(m.tx_bps)}" } else { "" }
+    let detail = if net.len() > 0 { "$mem · $net" } else { mem }
+    let ink = if (m.pressure is MemPressure.Critical) || m.cpu_temp_x10 >= 900 || m.cpu_x10 >= 900 {
+        Ink.Danger
+    } else if (m.pressure is MemPressure.Warn) || m.cpu_temp_x10 >= 800 || m.cpu_x10 >= 750 {
+        Ink.Warn
+    } else {
+        Ink.Accent
+    }
+    ActiveWidget {
+        kind: WidgetKind.System,
+        symbol: "cpu",
+        title: "CPU $cpu",
+        detail,
+        badge,
+        trail,
+        ongoing: m.cpu_temp_x10 >= 850 || m.cpu_x10 >= 850 || !(m.pressure is MemPressure.Normal),
+        icon_ink: ink,
     }
 }
 
@@ -444,6 +486,7 @@ priv fn build_active_root_widgets(
                 }
             }
             WidgetKind.Price => out.push(price_widget(live, now_s))
+            WidgetKind.System => out.push(build_system_widget(live.sysmon))
             WidgetKind.NowPlaying => {
                 if build_now_playing_widget(live.np, now_s) is .Some(aw) { out.push(aw) }
             }
@@ -487,6 +530,7 @@ priv fn widget_strip_primary_label(aw: ActiveWidget) -> str {
             WidgetKind.Timer => "Open Timers",
             WidgetKind.NowPlaying => "Play / Pause",
             WidgetKind.Price => "View Quote",
+            WidgetKind.System => "Open Monitor",
             WidgetKind.Plugin => "Open",
         }
     }

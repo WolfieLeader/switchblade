@@ -55,14 +55,17 @@ test "max-bytes enums map, label, step and cap, and unlimited is zero" {
     assert ClipMaxBytes.Unlimited.step(false) == ClipMaxBytes.Gb5
 }
 
-test "enter-action enums toggle between paste and copy and label both" {
-    assert ClipEnterAction.Paste.ix() == 0 && ClipEnterAction.Copy.ix() == 1
+test "enter-action enums cycle paste, copy and paste-plain and label all three" {
+    assert ClipEnterAction.Paste.ix() == 0 && ClipEnterAction.Copy.ix() == 1 && ClipEnterAction.PastePlain.ix() == 2
     assert ClipEnterAction.from_ix(0) == ClipEnterAction.Paste
     assert ClipEnterAction.from_ix(1) == ClipEnterAction.Copy
+    assert ClipEnterAction.from_ix(2) == ClipEnterAction.PastePlain
     assert ClipEnterAction.from_ix(7) == ClipEnterAction.Paste
     assert ClipEnterAction.Paste.step(true) == ClipEnterAction.Copy
-    assert ClipEnterAction.Copy.step(true) == ClipEnterAction.Paste
-    assert ClipEnterAction.Paste.label() == "Paste to App" && ClipEnterAction.Copy.label() == "Copy"
+    assert ClipEnterAction.Copy.step(true) == ClipEnterAction.PastePlain
+    assert ClipEnterAction.PastePlain.step(true) == ClipEnterAction.Paste
+    assert ClipEnterAction.Paste.step(false) == ClipEnterAction.PastePlain
+    assert ClipEnterAction.Paste.label() == "Paste to App" && ClipEnterAction.Copy.label() == "Copy" && ClipEnterAction.PastePlain.label() == "Paste as Plain Text"
 }
 
 test "clip overrides only write non-default R, M, MB and E rows and read them back" {

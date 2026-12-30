@@ -53,6 +53,7 @@ priv fn app_handle_mode_nav(mut st: LauncherState, mut vs: LauncherViewState, ho
                 let act = match st.overrides.clip_enter_action {
                     ClipEnterAction.Paste => RowActionKind.PasteClip
                     ClipEnterAction.Copy => RowActionKind.CopyResult
+                    ClipEnterAction.PastePlain => RowActionKind.PastePlainClip
                 }
                 app_exec_clip_action(mut st, host, act, now_ns)
             } else {
@@ -175,7 +176,7 @@ priv fn app_handle_mode_nav(mut st: LauncherState, mut vs: LauncherViewState, ho
                             WidgetKind.Weather => app_enter_mode(mut st, mut vs, host, ViewMode.Weather)
                             WidgetKind.Clipboard => app_enter_mode(mut st, mut vs, host, ViewMode.Clipboard)
                             WidgetKind.OpenCode => app_activate_oc_widget(mut st, mut vs, host, now_ns)
-                            WidgetKind.Timer | WidgetKind.NowPlaying | WidgetKind.Price | WidgetKind.Plugin => {
+                            WidgetKind.Timer | WidgetKind.NowPlaying | WidgetKind.Price | WidgetKind.System | WidgetKind.Plugin => {
                                 let aw_c = aw.clone()
                                 app_exec_widget_action(mut st, mut vs, host, aw_c, now_ns)
                             }

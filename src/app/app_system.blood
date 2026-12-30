@@ -261,6 +261,17 @@ priv fn app_run_desktop_system_cmd(
         app_sync_system_cmds(mut st)
         if st.mode is ViewMode.Root { app_rebuild_rows(mut st, host) }
         app_set_toast(mut st, keep_awake_toast(st.platform, next), now_ns)
+    } else if act is SystemAction.ToggleResourceHud {
+        let pinned = if live_io {
+            match host_system_toggle_resource_hud() {
+                .Some(on) => on
+                .None => {
+                    app_set_toast(mut st, "Resource HUD unavailable", now_ns)
+                    return ()
+                }
+            }
+        } else { true }
+        app_set_toast(mut st, if pinned { "Resource HUD pinned on" } else { "Resource HUD back to alert-only" }, now_ns)
     } else if act is SystemAction.ToggleHiddenFiles {
         let next = if live_io {
             match host_system_toggle_hidden_files() {

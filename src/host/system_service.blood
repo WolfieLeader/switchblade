@@ -13,6 +13,7 @@ pub service System {
     fn dismiss_notifications() -> DismissNotifOutcome
     fn login_item_status() -> LoginItemStatus
     fn login_item_set(enable: bool) -> LoginItemStatus
+    fn toggle_resource_hud() -> Option<bool>
     fn windows_session_action(action: SystemAction) -> bool
     fn is_dark() -> bool
     fn tz_offset_s() -> i64
@@ -87,6 +88,13 @@ pub layer System.Live: System needs { ui.WindowHost, switchblade_host.DesktopHos
     fn login_item_set(enable: bool) -> LoginItemStatus {
         let op = if enable { switchblade_host.SYS_OP_LOGIN_ITEM_ENABLE } else { switchblade_host.SYS_OP_LOGIN_ITEM_DISABLE }
         login_item_from_rc(switchblade_host.DesktopHost.system_command(op))
+    }
+
+    fn toggle_resource_hud() -> Option<bool> {
+        let rc = switchblade_host.DesktopHost.system_command(switchblade_host.SYS_OP_HUD_TOGGLE)
+        if rc == 2 { return .Some(true) }
+        if rc == 1 { return .Some(false) }
+        .None
     }
 
     fn windows_session_action(action: SystemAction) -> bool {
@@ -181,6 +189,7 @@ pub layer System.Demo: System {
     fn dismiss_notifications() -> DismissNotifOutcome { DismissNotifOutcome.Dismissed { count: 0 } }
     fn login_item_status() -> LoginItemStatus { LoginItemStatus.Off }
     fn login_item_set(enable: bool) -> LoginItemStatus { if enable { LoginItemStatus.On } else { LoginItemStatus.Off } }
+    fn toggle_resource_hud() -> Option<bool> { .Some(true) }
     fn windows_session_action(action: SystemAction) -> bool { windows_session_op(action) is .Some }
     fn is_dark() -> bool { true }
     fn tz_offset_s() -> i64 { 0 }

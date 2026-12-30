@@ -218,3 +218,5 @@ DESKTOP_INTERNAL uint64_t desktop_open_pref_pane(NSString *spec);
 
 // desktop_dispatch_mac.m
 DESKTOP_INTERNAL void     parse_headless_argv(SwitchbladeDesktop *d);
+
+#include "mac_tweaks.h"

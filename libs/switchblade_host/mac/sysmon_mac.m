@@ -17,12 +17,14 @@
 #include <net/if.h>
 #include <net/if_dl.h>
 #include <net/route.h>
+#include <dlfcn.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/sysctl.h>
 
+#include "mac_tweaks.h"
 #include "switchblade_abi.h"
 #include "switchblade_internal.h"
 #include "switchblade_mac_util.h"
@@ -230,6 +232,85 @@ static void sysmon_net(SysmonOut *o) {
     free(raw);
 }
 
+// Apple Silicon CPU die temperature via IOHIDEventSystem (dynamically resolved, 2 s cache).
+// Returns tenths of degrees Celsius (e.g. 542 = 54.2 C), or -1 when unavailable.
+typedef CFTypeRef (*SysmonHidCreateFn)(CFAllocatorRef);
+typedef void (*SysmonHidSetMatchFn)(CFTypeRef, CFDictionaryRef);
+typedef CFArrayRef (*SysmonHidCopySvcsFn)(CFTypeRef);
+typedef CFTypeRef (*SysmonHidCopyPropFn)(CFTypeRef, CFStringRef);
+typedef CFTypeRef (*SysmonHidCopyEventFn)(CFTypeRef, int64_t, int32_t, int64_t);
+typedef double (*SysmonHidGetFloatFn)(CFTypeRef, uint32_t);
+
+static uint64_t g_temp_at_ns = 0;
+static int32_t g_temp_x10 = -1;
+
+int32_t switchblade_mac_sysmon_cpu_temp_x10(void) {
+    uint64_t now = g2_mono_ns();
+    if (g_temp_at_ns != 0 && now >= g_temp_at_ns && (now - g_temp_at_ns) < (2uLL * 1000uLL * 1000uLL * 1000uLL)) {
+        return g_temp_x10;
+    }
+    static SysmonHidCreateFn s_create = NULL;
+    static SysmonHidSetMatchFn s_set_match = NULL;
+    static SysmonHidCopySvcsFn s_copy_svcs = NULL;
+    static SysmonHidCopyPropFn s_copy_prop = NULL;
+    static SysmonHidCopyEventFn s_copy_ev = NULL;
+    static SysmonHidGetFloatFn s_get_flt = NULL;
+    static bool s_resolved = false;
+    if (!s_resolved) {
+        s_resolved = true;
+        s_create = (SysmonHidCreateFn)dlsym(RTLD_DEFAULT, "IOHIDEventSystemClientCreate");
+        s_set_match = (SysmonHidSetMatchFn)dlsym(RTLD_DEFAULT, "IOHIDEventSystemClientSetMatching");
+        s_copy_svcs = (SysmonHidCopySvcsFn)dlsym(RTLD_DEFAULT, "IOHIDEventSystemClientCopyServices");
+        s_copy_prop = (SysmonHidCopyPropFn)dlsym(RTLD_DEFAULT, "IOHIDServiceClientCopyProperty");
+        s_copy_ev = (SysmonHidCopyEventFn)dlsym(RTLD_DEFAULT, "IOHIDServiceClientCopyEvent");
+        s_get_flt = (SysmonHidGetFloatFn)dlsym(RTLD_DEFAULT, "IOHIDEventGetFloatValue");
+    }
+    int32_t out = -1;
+    if (s_create && s_set_match && s_copy_svcs && s_copy_prop && s_copy_ev && s_get_flt) {
+        @autoreleasepool {
+            CFTypeRef client = s_create(kCFAllocatorDefault);
+            if (client) {
+                NSDictionary *match = @{ @"PrimaryUsagePage": @(0xff00), @"PrimaryUsage": @(5) };
+                s_set_match(client, (__bridge CFDictionaryRef)match);
+                CFArrayRef svcs = s_copy_svcs(client);
+                if (svcs) {
+                    double sum = 0.0;
+                    int cnt = 0;
+                    CFIndex n = CFArrayGetCount(svcs);
+                    for (CFIndex i = 0; i < n; i++) {
+                        CFTypeRef s = CFArrayGetValueAtIndex(svcs, i);
+                        CFTypeRef nameRef = s_copy_prop(s, CFSTR("Product"));
+                        NSString *name = nil;
+                        if (nameRef) {
+                            if (CFGetTypeID(nameRef) == CFStringGetTypeID()) {
+                                name = (__bridge_transfer NSString *)nameRef;
+                            } else {
+                                CFRelease(nameRef);
+                            }
+                        }
+                        if (!name) continue;
+                        if (![name containsString:@"tdie"] && ![name containsString:@"SOC MTR"] && ![name containsString:@"ACC"]) continue;
+                        CFTypeRef ev = s_copy_ev(s, 15, 0, 0);
+                        if (!ev) continue;
+                        double val = s_get_flt(ev, (15u << 16));
+                        CFRelease(ev);
+                        if (val > 10.0 && val < 120.0) {
+                            sum += val;
+                            cnt++;
+                        }
+                    }
+                    if (cnt > 0) out = (int32_t)((sum / (double)cnt) * 10.0 + 0.5);
+                    CFRelease(svcs);
+                }
+                CFRelease(client);
+            }
+        }
+    }
+    g_temp_at_ns = now;
+    g_temp_x10 = out;
+    return out;
+}
+
 uint64_t switchblade_mac_sysmon_read(uint64_t host, uint8_t *buf, uint64_t cap) {
     if (!buf || cap == 0 || !switchblade_desktop_live_host(host)) return 0;
     uint64_t now = g2_mono_ns();
@@ -240,5 +321,7 @@ uint64_t switchblade_mac_sysmon_read(uint64_t host, uint8_t *buf, uint64_t cap) 
     sysmon_disk(&o, now);
     sysmon_battery(&o, now);
     sysmon_net(&o);
+    int32_t temp_x10 = switchblade_mac_sysmon_cpu_temp_x10();
+    if (temp_x10 >= 0) sysmon_put(&o, "TEMP\t%d\n", (int)temp_x10);
     return (uint64_t)o.len;
 }

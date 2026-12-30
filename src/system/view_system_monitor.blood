@@ -202,7 +202,9 @@ priv fn sysmon_emit_charts(mut vs: LauncherViewState, m: SysMonState, clip: ui.R
     let net = sysmon_chart_rect(2)
     let memory = sysmon_memory(m)
     let warning = if memory.ink is Ink.Warn | Ink.Danger { "${sysmon_pressure_label(m.pressure)} pressure" } else { "" }
-    sysmon_emit_reading(mut vs, cpu, "CPU", sysmon_cpu_value(m), "", Ink.Quiet, clip)
+    let temp_lbl = sysmon_fmt_temp(m.cpu_temp_x10)
+    let temp_ink = if m.cpu_temp_x10 >= 900 { Ink.Danger } else if m.cpu_temp_x10 >= 800 { Ink.Warn } else { Ink.Quiet }
+    sysmon_emit_reading(mut vs, cpu, "CPU", sysmon_cpu_value(m), temp_lbl, temp_ink, clip)
     sysmon_emit_reading(mut vs, mem, memory.label, memory.value, warning, memory.ink, clip)
     sysmon_emit_reading(mut vs, net, "Network", sysmon_download_value(m), sysmon_upload_value(m), Ink.Quiet, clip)
     let accent = vs.th.ink_color(Ink.Accent, State.Rest, 0.95)
