@@ -187,3 +187,49 @@ test "capturing HTML that pushes history over max_bytes evicts the older unpinne
         }
     }
 }
+
+test "PastePlain Return pastes text as plain text and falls back to normal Paste with matching footer on image clips" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = cr_launcher()
+            st.clipboard = cr_history()
+            st.overrides.clip_enter_action = ClipEnterAction.PastePlain
+            st.clipboard.enter_action = ClipEnterAction.PastePlain
+            assert ClipboardHistory.record(mut st.clipboard, "Quarterly roadmap", CR_NOW)
+            assert ClipboardHistory.set_top_rich(mut st.clipboard, "{\\rtf1 Quarterly roadmap}", "<b>Quarterly roadmap</b>")
+            assert ClipboardHistory.record_image(mut st.clipboard, "/tmp/switchblade-demo/shot.png", 640, 480, CR_NOW + 10)
+            app_refresh_results(mut st, mut vs, host)
+
+            // Selected row 0 is the image clip: Return must paste the image instead of no-oping.
+            assert st.input.clip_indices.len() >= 2
+            assert st.clipboard.items[st.input.clip_indices[0]].kind is ClipKind.Image
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 100)
+            assert st.overlay.toast == "Pasted image"
+
+            // Selected row 1 is a rich text clip: Return pastes as plain text.
+            st.selected = 1
+            app_clear_toast(mut st)
+            assert !(st.clipboard.items[st.input.clip_indices[1]].kind is ClipKind.Image)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 200)
+            assert st.overlay.toast == "Pasted plain text"
+        }
+    }
+    provide { TextMeasure.Proportional } {
+        let h = cr_history()
+        h.enter_action = ClipEnterAction.PastePlain
+        assert ClipboardHistory.record(mut h, "hello", CR_NOW)
+        assert ClipboardHistory.record_image(mut h, "/tmp/switchblade-demo/shot.png", 640, 480, CR_NOW + 10)
+        let full = ui.Rect.new(0.0, 0.0, PANEL_W, PANEL_H)
+        let options = FrameOptions { mode: ViewMode.Clipboard, headless: true, reduced_motion: true }
+
+        let vs_img = LauncherViewState.new()
+        let _ = render_clipboard_view(mut vs_img, h, CatalogIndex.new(), [0, 1], options, "", 0.0, 0, 0.0, GlassConfig {}, ActionsMenuState {}, "", CR_NOW + 20, 0, full)
+        assert cf_has_footer_hint(vs_img, "Paste") && !cf_has_footer_hint(vs_img, "Paste Plain")
+
+        let vs_txt = LauncherViewState.new()
+        let _ = render_clipboard_view(mut vs_txt, h, CatalogIndex.new(), [0, 1], options, "", 0.0, 1, 0.0, GlassConfig {}, ActionsMenuState {}, "", CR_NOW + 20, 0, full)
+        assert cf_has_footer_hint(vs_txt, "Paste Plain")
+    }
+}
