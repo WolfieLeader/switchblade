@@ -53,7 +53,9 @@ Package {
                 "mac/confetti_mac.m",
                 "mac/http_mac.m",
                 "mac/ai_commands_mac.m",
-                "mac/launcher_import.m"
+                "mac/launcher_import.m",
+                "mac/mac_tweaks.m",
+                "mac/mac_hud.m"
             ]
             include_dirs: ["mac"]
             c_flags: ["-std=c23", "-fobjc-arc", "-O2", "-Wall", "-Wextra", "-Werror"]

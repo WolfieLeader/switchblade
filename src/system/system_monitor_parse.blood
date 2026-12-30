@@ -301,6 +301,9 @@ priv fn parse_sysmon_sample(raw: str) -> Option<SysMonSample> {
             "NET" => if f.len() >= 3 && f[0].len() > 0 {
                 s.nets.push(NetCount { name: f[0].clone(), rx: parse_u64(f[1]) ?? 0, tx: parse_u64(f[2]) ?? 0 })
             }
+            "TEMP" => if f.len() >= 1 {
+                s.cpu_temp_x10 = sysmon_parse_signed(f[0]).to_i32()
+            }
             "STAT" => if sysmon_parse_proc_stat_line(rest) is .Some(ct) {
                 if s.cores.len() < SYSMON_MAX_CORES { s.cores.push(ct) }
             }

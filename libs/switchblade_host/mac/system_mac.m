@@ -1,6 +1,7 @@
 // System commands: caffeinate-style Keep Awake, Finder hidden files, default input mute, disk eject,
 // and Notification Center dismissal. Every mutation is a no-op in headless runs and on failure.
 #include "desktop_internal.h"
+#include "mac_tweaks.h"
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <CoreAudio/CoreAudio.h>
 #import <AudioToolbox/AudioToolbox.h>
@@ -405,7 +406,9 @@ static uint64_t system_toggle_keep_awake(void) {
             out = 2uLL;
         }
     }
+    bool next_state = g_keep_awake;
     pthread_mutex_unlock(&g_sys_mu);
+    if (out != 0uLL) switchblade_mac_tweaks_on_keep_awake(next_state);
     return out;
 }
 
@@ -455,6 +458,7 @@ uint64_t switchblade_mac_system_command(uint64_t op) {
         if (op == SWITCHBLADE_SYS_OP_LOGIN_ITEM_STATUS) return system_login_item_status();
         if (op == SWITCHBLADE_SYS_OP_LOGIN_ITEM_ENABLE) return system_login_item_set(true);
         if (op == SWITCHBLADE_SYS_OP_LOGIN_ITEM_DISABLE) return system_login_item_set(false);
+        if (op == SWITCHBLADE_SYS_OP_HUD_TOGGLE) return switchblade_mac_tweaks_toggle_hud();
     }
     return 0;
 }

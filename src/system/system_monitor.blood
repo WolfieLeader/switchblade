@@ -57,6 +57,8 @@ pub struct SysMonSample {
     pub disk_total: u64 = 0
     pub bat: BatteryInfo = BatteryInfo {}
     pub nets: Vec<NetCount> = []
+    /// CPU die temperature in tenths of degrees Celsius (`-1` when unavailable).
+    pub cpu_temp_x10: i32 = -1
 }
 
 /// Aggregate readings and bounded chart histories. Processes owns its own list.
@@ -78,6 +80,7 @@ pub struct SysMonState {
     pub disk_free: u64 = 0
     pub disk_total: u64 = 0
     pub bat: BatteryInfo = BatteryInfo {}
+    pub cpu_temp_x10: i32 = -1
 }
 
 /// Busy share of the ticks between two readings in tenths of a percent (`0..=1000`); a counter that
@@ -193,6 +196,7 @@ pub fn SysMonState.apply(mut s: SysMonState, move cur: SysMonSample) {
     s.disk_free = cur.disk_free
     s.disk_total = cur.disk_total
     s.bat = cur.bat
+    s.cpu_temp_x10 = cur.cpu_temp_x10
 
     // Memory is absolute, so the first reading is useful. Never bridge a missing sample.
     if !consecutive || cur.mem_total == 0 || cur.mem_total != s.prev.mem_total { s.mem_hist.clear() }
@@ -217,6 +221,11 @@ pub fn SysMonState.apply(mut s: SysMonState, move cur: SysMonSample) {
     }
     s.prev = cur
     s.has_prev = true
+}
+
+/// `"54°C"` from tenths of degrees Celsius, or `""` when unknown.
+priv fn sysmon_fmt_temp(temp_x10: i32) -> str {
+    if temp_x10 < 0 { "" } else { "${temp_x10 / 10}°C" }
 }
 
 /// `"24.6%"` from tenths of a percent.
@@ -281,6 +290,7 @@ priv fn sysmon_battery_label(b: BatteryInfo) -> str {
 /// A plain-text summary of the latest figures for Copy Summary.
 priv fn sysmon_summary(s: SysMonState) -> str {
     let cpu = if s.cpu_hist.len() > 0 { sysmon_fmt_pct(s.cpu_x10) } else { "—" }
+    let temp = if s.cpu_temp_x10 >= 0 { " (${sysmon_fmt_temp(s.cpu_temp_x10)})" } else { "" }
     let mem = if s.mem_total == 0 { "—" } else { "${sysmon_fmt_mem(s.mem_used)} of ${sysmon_fmt_mem(s.mem_total)} (${sysmon_pressure_label(s.pressure)})" }
     let disk = if s.disk_total == 0 { "—" } else { "${sysmon_fmt_disk(s.disk_free)} free of ${sysmon_fmt_disk(s.disk_total)}" }
     let bat = if s.bat.state is BatState.Absent {
@@ -291,7 +301,7 @@ priv fn sysmon_summary(s: SysMonState) -> str {
         "${s.bat.pct}% ${sysmon_battery_label(s.bat)}"
     }
     let net = if s.rx_hist.len() > 0 { "↓ ${sysmon_fmt_rate(s.rx_bps)} ↑ ${sysmon_fmt_rate(s.tx_bps)}" } else { "—" }
-    "CPU: $cpu\nMemory: $mem\nDisk: $disk\nBattery: $bat\nNetwork: $net"
+    "CPU: $cpu$temp\nMemory: $mem\nDisk: $disk\nBattery: $bat\nNetwork: $net"
 }
 
 /// A smooth deterministic curve of `n` samples around `mid` swinging by `amp`, for demo histories.
@@ -319,6 +329,7 @@ pub fn SysMonState.demo() -> SysMonState {
     s.disk_total = 994_662_584_320
     s.disk_free = 412_400_000_000
     s.bat = BatteryInfo { state: BatState.Charging, pct: 84, health_pct: 94, cycles: 212, time_min: 52 }
+    s.cpu_temp_x10 = 542
     s
 }
 

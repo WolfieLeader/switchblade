@@ -4,10 +4,10 @@ namespace switchblade
 /// A wake this close to the next due sample takes it, so the 1 s cadence does not slip a frame.
 priv const SYSMON_DUE_SLACK_NS: u64 = 8_000_000
 
-/// True while live sampling is wanted: the panel is shown on the System Monitor in a live session.
+/// True while live sampling is wanted: the panel is shown on the System Monitor, or on Root with the System widget enabled.
 @budget(max_heap_allocs: 0)
 priv fn sysmon_wants_tick(st: LauncherState) -> bool {
-    st.visible && (st.mode is ViewMode.SystemMonitor) && st.is_live()
+    st.visible && st.is_live() && ((st.mode is ViewMode.SystemMonitor) || (root_widgets_visible(st) && st.live.widgets_cfg.is_enabled(WidgetKind.System)))
 }
 
 /// True when the next 1 s sample is due (or has never been taken).
@@ -23,7 +23,7 @@ priv fn sysmon_wait_ms(last_poll_ns: u64, now_ns: u64) -> u64 {
 }
 
 /// One host snapshot per refresh; demo figures never touch the host.
-priv fn app_sysmon_refresh(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { System } {
+priv fn app_sysmon_refresh(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { System, std.sys.Clock } {
     if !st.is_live() {
         if !st.live.sysmon.ready {
             st.live.sysmon = SysMonState.demo()
@@ -36,11 +36,14 @@ priv fn app_sysmon_refresh(mut st: LauncherState, host: HostHandle, now_ns: u64)
             st.live.sysmon = SysMonState { last_poll_ns: now_ns }
         }
     }
+    if (st.mode is ViewMode.Root || st.mode is ViewMode.Widgets) && st.live.widgets_cfg.is_enabled(WidgetKind.System) {
+        app_sync_live_widgets(mut st, now_epoch_s())
+    }
     st.dirty = true
 }
 
-/// The 1 s sampler, called every loop step: it does nothing unless the monitor is open and live.
-priv fn app_sysmon_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { System } {
+/// The 1 s sampler, called every loop step: it does nothing unless the monitor (or System widget) is visible and live.
+priv fn app_sysmon_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { System, std.sys.Clock } {
     if sysmon_wants_tick(st) && sysmon_due(st.live.sysmon.last_poll_ns, now_ns) {
         app_sysmon_refresh(mut st, host, now_ns)
     }
