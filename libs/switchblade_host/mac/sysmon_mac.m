@@ -241,45 +241,53 @@ typedef CFTypeRef (*SysmonHidCopyPropFn)(CFTypeRef, CFStringRef);
 typedef CFTypeRef (*SysmonHidCopyEventFn)(CFTypeRef, int64_t, int32_t, int64_t);
 typedef double (*SysmonHidGetFloatFn)(CFTypeRef, uint32_t);
 
+static pthread_mutex_t g_temp_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_temp_at_ns = 0;
 static int32_t g_temp_x10 = -1;
 
+static SysmonHidCreateFn s_hid_create = NULL;
+static SysmonHidSetMatchFn s_hid_set_match = NULL;
+static SysmonHidCopySvcsFn s_hid_copy_svcs = NULL;
+static SysmonHidCopyPropFn s_hid_copy_prop = NULL;
+static SysmonHidCopyEventFn s_hid_copy_ev = NULL;
+static SysmonHidGetFloatFn s_hid_get_flt = NULL;
+static dispatch_once_t s_hid_once;
+
+static void sysmon_resolve_hid_once(void) {
+    dispatch_once(&s_hid_once, ^{
+        s_hid_create = (SysmonHidCreateFn)dlsym(RTLD_DEFAULT, "IOHIDEventSystemClientCreate");
+        s_hid_set_match = (SysmonHidSetMatchFn)dlsym(RTLD_DEFAULT, "IOHIDEventSystemClientSetMatching");
+        s_hid_copy_svcs = (SysmonHidCopySvcsFn)dlsym(RTLD_DEFAULT, "IOHIDEventSystemClientCopyServices");
+        s_hid_copy_prop = (SysmonHidCopyPropFn)dlsym(RTLD_DEFAULT, "IOHIDServiceClientCopyProperty");
+        s_hid_copy_ev = (SysmonHidCopyEventFn)dlsym(RTLD_DEFAULT, "IOHIDServiceClientCopyEvent");
+        s_hid_get_flt = (SysmonHidGetFloatFn)dlsym(RTLD_DEFAULT, "IOHIDEventGetFloatValue");
+    });
+}
+
 int32_t switchblade_mac_sysmon_cpu_temp_x10(void) {
+    pthread_mutex_lock(&g_temp_mu);
     uint64_t now = g2_mono_ns();
     if (g_temp_at_ns != 0 && now >= g_temp_at_ns && (now - g_temp_at_ns) < (2uLL * 1000uLL * 1000uLL * 1000uLL)) {
-        return g_temp_x10;
+        int32_t cached = g_temp_x10;
+        pthread_mutex_unlock(&g_temp_mu);
+        return cached;
     }
-    static SysmonHidCreateFn s_create = NULL;
-    static SysmonHidSetMatchFn s_set_match = NULL;
-    static SysmonHidCopySvcsFn s_copy_svcs = NULL;
-    static SysmonHidCopyPropFn s_copy_prop = NULL;
-    static SysmonHidCopyEventFn s_copy_ev = NULL;
-    static SysmonHidGetFloatFn s_get_flt = NULL;
-    static bool s_resolved = false;
-    if (!s_resolved) {
-        s_resolved = true;
-        s_create = (SysmonHidCreateFn)dlsym(RTLD_DEFAULT, "IOHIDEventSystemClientCreate");
-        s_set_match = (SysmonHidSetMatchFn)dlsym(RTLD_DEFAULT, "IOHIDEventSystemClientSetMatching");
-        s_copy_svcs = (SysmonHidCopySvcsFn)dlsym(RTLD_DEFAULT, "IOHIDEventSystemClientCopyServices");
-        s_copy_prop = (SysmonHidCopyPropFn)dlsym(RTLD_DEFAULT, "IOHIDServiceClientCopyProperty");
-        s_copy_ev = (SysmonHidCopyEventFn)dlsym(RTLD_DEFAULT, "IOHIDServiceClientCopyEvent");
-        s_get_flt = (SysmonHidGetFloatFn)dlsym(RTLD_DEFAULT, "IOHIDEventGetFloatValue");
-    }
+    sysmon_resolve_hid_once();
     int32_t out = -1;
-    if (s_create && s_set_match && s_copy_svcs && s_copy_prop && s_copy_ev && s_get_flt) {
+    if (s_hid_create && s_hid_set_match && s_hid_copy_svcs && s_hid_copy_prop && s_hid_copy_ev && s_hid_get_flt) {
         @autoreleasepool {
-            CFTypeRef client = s_create(kCFAllocatorDefault);
+            CFTypeRef client = s_hid_create(kCFAllocatorDefault);
             if (client) {
                 NSDictionary *match = @{ @"PrimaryUsagePage": @(0xff00), @"PrimaryUsage": @(5) };
-                s_set_match(client, (__bridge CFDictionaryRef)match);
-                CFArrayRef svcs = s_copy_svcs(client);
+                s_hid_set_match(client, (__bridge CFDictionaryRef)match);
+                CFArrayRef svcs = s_hid_copy_svcs(client);
                 if (svcs) {
                     double sum = 0.0;
                     int cnt = 0;
                     CFIndex n = CFArrayGetCount(svcs);
                     for (CFIndex i = 0; i < n; i++) {
                         CFTypeRef s = CFArrayGetValueAtIndex(svcs, i);
-                        CFTypeRef nameRef = s_copy_prop(s, CFSTR("Product"));
+                        CFTypeRef nameRef = s_hid_copy_prop(s, CFSTR("Product"));
                         NSString *name = nil;
                         if (nameRef) {
                             if (CFGetTypeID(nameRef) == CFStringGetTypeID()) {
@@ -290,9 +298,9 @@ int32_t switchblade_mac_sysmon_cpu_temp_x10(void) {
                         }
                         if (!name) continue;
                         if (![name containsString:@"tdie"] && ![name containsString:@"SOC MTR"] && ![name containsString:@"ACC"]) continue;
-                        CFTypeRef ev = s_copy_ev(s, 15, 0, 0);
+                        CFTypeRef ev = s_hid_copy_ev(s, 15, 0, 0);
                         if (!ev) continue;
-                        double val = s_get_flt(ev, (15u << 16));
+                        double val = s_hid_get_flt(ev, (15u << 16));
                         CFRelease(ev);
                         if (val > 10.0 && val < 120.0) {
                             sum += val;
@@ -306,8 +314,9 @@ int32_t switchblade_mac_sysmon_cpu_temp_x10(void) {
             }
         }
     }
-    g_temp_at_ns = now;
+    g_temp_at_ns = g2_mono_ns();
     g_temp_x10 = out;
+    pthread_mutex_unlock(&g_temp_mu);
     return out;
 }
 

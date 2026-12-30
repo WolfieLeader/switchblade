@@ -22,6 +22,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/sysctl.h>
+#include <unistd.h>
 
 #define MAC_HUD_MAX_CORES 64u
 
@@ -39,6 +40,7 @@ typedef struct {
 
 static os_unfair_lock g_hud_lock = OS_UNFAIR_LOCK_INIT;
 static dispatch_source_t g_hud_timer = NULL;
+static int g_hud_timer_poll_secs = 0;
 static HudSampleState g_hud_st = { 0 };
 static _Atomic bool g_hud_pinned = false;
 
@@ -136,6 +138,36 @@ static void hud_fmt_rate(uint64_t bps, char *buf, size_t cap) {
     else (void)snprintf(buf, cap, "%lluB", (unsigned long long)bps);
 }
 
+static bool hud_is_frontmost_fullscreen(NSScreen *scr) {
+    NSRunningApplication *front = [NSWorkspace sharedWorkspace].frontmostApplication;
+    if (!front || front.processIdentifier == getpid()) return false;
+    pid_t fpid = front.processIdentifier;
+    NSRect sf = scr.frame;
+    CFArrayRef wins = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID
+    );
+    if (!wins) return false;
+    bool full = false;
+    CFIndex n = CFArrayGetCount(wins);
+    for (CFIndex i = 0; i < n; i++) {
+        NSDictionary *w = (__bridge NSDictionary *)CFArrayGetValueAtIndex(wins, i);
+        NSNumber *pid = w[(__bridge NSString *)kCGWindowOwnerPID];
+        NSNumber *layer = w[(__bridge NSString *)kCGWindowLayer];
+        if (!pid || pid.intValue != fpid || !layer || layer.intValue != 0) continue;
+        NSDictionary *bd = w[(__bridge NSString *)kCGWindowBounds];
+        CGRect br = CGRectZero;
+        if (bd && CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bd, &br)) {
+            if (fabs(br.size.width - sf.size.width) <= 2.0 && fabs(br.size.height - sf.size.height) <= 2.0) {
+                full = true;
+                break;
+            }
+        }
+    }
+    CFRelease(wins);
+    return full;
+}
+
 static void hud_apply_ui_main(bool show, NSString *text, int severity, bool bottom) {
     if (!show) {
         if (g_hud_panel && g_hud_currently_shown) {
@@ -153,7 +185,7 @@ static void hud_apply_ui_main(bool show, NSString *text, int severity, bool bott
     NSScreen *scr = [NSScreen mainScreen];
     if (!scr) return;
     CGFloat top_inset = (scr.frame.origin.y + scr.frame.size.height) - (scr.visibleFrame.origin.y + scr.visibleFrame.size.height);
-    if (top_inset < 1.0 && !atomic_load(&g_hud_pinned)) {
+    if (top_inset < 1.0 && !atomic_load(&g_hud_pinned) && hud_is_frontmost_fullscreen(scr)) {
         if (g_hud_panel && g_hud_currently_shown) {
             g_hud_currently_shown = false;
             [g_hud_panel orderOut:nil];
@@ -218,8 +250,11 @@ static void hud_apply_ui_main(bool show, NSString *text, int severity, bool bott
     g_hud_label.frame = NSMakeRect(24, 6, ceil(g_hud_label.frame.size.width) + 2.0, 16);
 
     NSRect vf = scr.visibleFrame;
+    CGFloat safe_top = 0.0;
+    if (@available(macOS 12.0, *)) safe_top = scr.safeAreaInsets.top;
+    CGFloat top_pad = (top_inset < 1.0) ? fmax(safe_top + 10.0, 34.0) : 10.0;
     CGFloat x = vf.origin.x + vf.size.width - w - 14.0;
-    CGFloat y = bottom ? (vf.origin.y + 14.0) : (vf.origin.y + vf.size.height - h - 10.0);
+    CGFloat y = bottom ? (vf.origin.y + 14.0) : (vf.origin.y + vf.size.height - h - top_pad);
     [g_hud_panel setFrame:NSMakeRect(x, y, w, h) display:YES];
 
     if (!g_hud_currently_shown) {
@@ -235,6 +270,18 @@ static void hud_apply_ui_main(bool show, NSString *text, int severity, bool bott
 static void hud_poll_once(bool force_ui) {
     switchblade_mac_tweaks_reload_config(false);
     MacTweaksConfig cfg = switchblade_mac_tweaks_get_config();
+    os_unfair_lock_lock(&g_hud_lock);
+    if (g_hud_timer && cfg.hud_poll_secs > 0 && cfg.hud_poll_secs != g_hud_timer_poll_secs) {
+        g_hud_timer_poll_secs = cfg.hud_poll_secs;
+        uint64_t next_ns = (uint64_t)cfg.hud_poll_secs * NSEC_PER_SEC;
+        dispatch_source_set_timer(
+            g_hud_timer,
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)next_ns),
+            next_ns,
+            500uLL * NSEC_PER_MSEC
+        );
+    }
+    os_unfair_lock_unlock(&g_hud_lock);
     bool pinned = atomic_load(&g_hud_pinned);
     if (!cfg.hud_enabled && !pinned) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -332,6 +379,7 @@ void switchblade_mac_hud_start(void) {
         dispatch_source_cancel(g_hud_timer);
         g_hud_timer = NULL;
     }
+    g_hud_timer_poll_secs = cfg.hud_poll_secs;
     dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
     g_hud_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
     if (g_hud_timer) {

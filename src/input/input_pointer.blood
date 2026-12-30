@@ -650,6 +650,15 @@ priv fn app_handle_menu(mut st: LauncherState, mut vs: LauncherViewState, host: 
             st.dirty = true
         }
         HostMenuEvent.SystemWake => {
+            if st.is_live() && !st.platform.is_linux() {
+                let ka = host_system_keep_awake_status()
+                if ka != st.live.sys_cmds.keep_awake {
+                    st.live.sys_cmds.keep_awake = ka
+                    app_sync_system_cmds(mut st)
+                    if st.mode is ViewMode.Root { app_rebuild_rows(mut st, host) }
+                    st.dirty = true
+                }
+            }
             app_check_ax_primer(mut st, host, now_ns)
             app_refresh_widget_data(mut st, host, now_epoch_s(), false)
         }

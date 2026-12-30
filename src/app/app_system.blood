@@ -248,15 +248,20 @@ priv fn app_run_desktop_system_cmd(
     }
     let live_io = st.is_live()
     if act is SystemAction.KeepAwake {
+        let want = !st.live.sys_cmds.keep_awake
         let next = if live_io {
-            match host_system_toggle_keep_awake() {
-                .Some(on) => on
-                .None => {
-                    app_set_toast(mut st, "Could not change Keep Awake", now_ns)
-                    return ()
+            if host_system_keep_awake_status() == want {
+                want
+            } else {
+                match host_system_toggle_keep_awake() {
+                    .Some(on) => on
+                    .None => {
+                        app_set_toast(mut st, "Could not change Keep Awake", now_ns)
+                        return ()
+                    }
                 }
             }
-        } else { !st.live.sys_cmds.keep_awake }
+        } else { want }
         st.live.sys_cmds.keep_awake = next
         app_sync_system_cmds(mut st)
         if st.mode is ViewMode.Root { app_rebuild_rows(mut st, host) }

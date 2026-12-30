@@ -384,6 +384,18 @@ static bool system_keep_awake_status(void) {
     return on;
 }
 
+void switchblade_mac_keep_awake_off(void) {
+    pthread_mutex_lock(&g_sys_mu);
+    bool was_on = g_keep_awake;
+    if (g_keep_awake) {
+        if (g_keep_awake_id != 0) IOPMAssertionRelease(g_keep_awake_id);
+        g_keep_awake_id = 0;
+        g_keep_awake = false;
+    }
+    pthread_mutex_unlock(&g_sys_mu);
+    if (was_on) switchblade_mac_tweaks_on_keep_awake(false);
+}
+
 static uint64_t system_toggle_keep_awake(void) {
     pthread_mutex_lock(&g_sys_mu);
     uint64_t out = 0;
