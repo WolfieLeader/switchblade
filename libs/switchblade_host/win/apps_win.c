@@ -1288,7 +1288,7 @@ static bool sb_msiexec_is_uninstall(const wchar_t *args) {
     return false;
 }
 
-static bool sb_name_is_junk(const wchar_t *name) {
+static bool sb_name_is_junk_ex(const wchar_t *name, bool allow_updater_suffix) {
     if (!name || !name[0]) return false;
     static const wchar_t *any_phrase[] = {
         L"uninstall", L"uninstaller", L"readme", L"read me", L"documentation",
@@ -1302,7 +1302,7 @@ static bool sb_name_is_junk(const wchar_t *name) {
         L"repair", L"remove", L"modify or repair",
     };
     static const wchar_t *suffix_phrase[] = {
-        L"help", L"manual", L"manuals", L"updater", L"support",
+        L"help", L"manual", L"manuals", L"support",
         L"on the web", L"web site",
     };
     for (size_t i = 0; i < sizeof(any_phrase) / sizeof(any_phrase[0]); i++) {
@@ -1313,6 +1313,43 @@ static bool sb_name_is_junk(const wchar_t *name) {
     }
     for (size_t i = 0; i < sizeof(suffix_phrase) / sizeof(suffix_phrase[0]); i++) {
         if (sb_ends_phrase_i(name, suffix_phrase[i])) return true;
+    }
+    if (!allow_updater_suffix && sb_ends_phrase_i(name, L"updater")) return true;
+    return false;
+}
+
+static bool sb_name_is_junk(const wchar_t *name) {
+    return sb_name_is_junk_ex(name, false);
+}
+
+static bool sb_has_non_ws_w(const wchar_t *s) {
+    if (!s) return false;
+    for (const wchar_t *q = s; *q; q++) {
+        if (*q != L' ' && *q != L'\t' && *q != L'\r' && *q != L'\n') return true;
+    }
+    return false;
+}
+
+// True when a shortcut launches a script directly or runs a shell/script host with arguments.
+static bool sb_link_runs_script_or_cmd(const wchar_t *target, const wchar_t *args) {
+    if (!target || !target[0] || sb_has_uri_scheme_w(target)) return false;
+    static const wchar_t *script_exts[] = {
+        L".ps1", L".cmd", L".bat", L".vbs", L".vbe", L".js",
+        L".jse", L".wsf", L".py", L".pyw", L".sh", L".ahk",
+    };
+    static const wchar_t *script_hosts[] = {
+        L"powershell.exe", L"pwsh.exe", L"cmd.exe", L"wscript.exe", L"cscript.exe",
+        L"wt.exe", L"bash.exe", L"wsl.exe", L"python.exe", L"pythonw.exe",
+        L"py.exe", L"pyw.exe", L"node.exe", L"bun.exe",
+        L"autohotkey.exe", L"autohotkey64.exe", L"autohotkey32.exe",
+    };
+    const wchar_t *base = sb_base_w(target);
+    for (size_t i = 0; i < sizeof(script_exts) / sizeof(script_exts[0]); i++) {
+        if (sb_ends_i(base, script_exts[i])) return true;
+    }
+    if (!sb_has_non_ws_w(args)) return false;
+    for (size_t i = 0; i < sizeof(script_hosts) / sizeof(script_hosts[0]); i++) {
+        if (_wcsicmp(base, script_hosts[i]) == 0) return true;
     }
     return false;
 }
@@ -1327,7 +1364,8 @@ static bool sb_link_is_junk(const wchar_t *link_path, const wchar_t *target, con
     };
     wchar_t stem[SB_WNAME];
     sb_stem_w(link_path, stem, SB_WNAME);
-    if (sb_name_is_junk(stem)) return true;
+    bool allow_updater = sb_link_runs_script_or_cmd(target, args);
+    if (sb_name_is_junk_ex(stem, allow_updater)) return true;
     if (target && target[0]) {
         const wchar_t *base = sb_base_w(target);
         if (_wcsicmp(base, L"update.exe") == 0) {
@@ -1608,9 +1646,10 @@ static void sb_scan_links_list(
         if (!target[0] && !link.is_msi && !link.has_virtual_pidl) continue;
         if (!target[0]) target = lnk;
 
+        bool allow_updater = sb_link_runs_script_or_cmd(link.target, link.args);
         wchar_t title[SB_WNAME];
         sb_shell_display_name(lnk, parent, ic, title, SB_WNAME);
-        if (!title[0] || sb_name_is_junk(title)) continue;
+        if (!title[0] || sb_name_is_junk_ex(title, allow_updater)) continue;
 
         wchar_t stem[SB_WNAME];
         sb_stem_w(lnk, stem, SB_WNAME);
@@ -3271,10 +3310,20 @@ typedef struct {
     size_t npids;
 } SbRestartJob;
 
+#ifndef SB_RESTART_WAIT_MS
+#define SB_RESTART_WAIT_MS 60000u
+#endif
+#ifndef SB_RESTART_FAST_MS
+#define SB_RESTART_FAST_MS 4000u
+#endif
+#ifndef APPS_WIN_TEST_HOOKS
+extern uint64_t switchblade_win_tray_balloon(const wchar_t *title, const wchar_t *body, const wchar_t *url, bool sound);
+#endif
+
 static DWORD WINAPI sb_restart_thread(LPVOID arg) {
     SbRestartJob *job = (SbRestartJob *)arg;
     bool all_gone = false;
-    for (int step = 0; step <= 80; step++) {
+    for (DWORD elapsed = 0; ; ) {
         bool alive = false;
         for (size_t i = 0; i < job->npids; i++) {
             HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, job->pids[i]);
@@ -3286,13 +3335,21 @@ static DWORD WINAPI sb_restart_thread(LPVOID arg) {
             if (alive) break;
         }
         if (!alive) { all_gone = true; break; }
-        if (step < 80) Sleep(50);
+        if (elapsed >= SB_RESTART_WAIT_MS) break;
+        DWORD step = elapsed < SB_RESTART_FAST_MS ? 50u : 250u;
+        if (elapsed + step > SB_RESTART_WAIT_MS) step = SB_RESTART_WAIT_MS - elapsed;
+        Sleep(step);
+        elapsed += step;
     }
     if (all_gone) {
         SbCom com;
         sb_com_enter(&com);
         (void)sb_launch_spec_ex(job->spec, true);
         sb_com_leave(&com);
+#ifndef APPS_WIN_TEST_HOOKS
+    } else {
+        (void)switchblade_win_tray_balloon(L"Restart timed out", L"The app is still running and was not reopened.", NULL, false);
+#endif
     }
     free(job->pids);
     free(job);
@@ -3573,7 +3630,7 @@ int64_t switchblade_mac_app_lifecycle(const uint8_t *path_or_bid, uint64_t len, 
     if (!signaled) { free(matched); return 0; }
     SbRestartJob *job = (SbRestartJob *)calloc(1, sizeof(SbRestartJob));
     DWORD *jpids = job ? (DWORD *)malloc(nmatched * sizeof(DWORD)) : NULL;
-    if (!job || !jpids) { free(jpids); free(job); free(matched); return 1; }
+    if (!job || !jpids) { free(jpids); free(job); free(matched); return 0; }
     sb_copy_w(job->spec, SB_WPATH, s);
     job->pids = jpids;
     job->npids = nmatched;
@@ -3581,7 +3638,7 @@ int64_t switchblade_mac_app_lifecycle(const uint8_t *path_or_bid, uint64_t len, 
     free(matched);
     HANDLE th = CreateThread(NULL, 0, sb_restart_thread, job, 0, NULL);
     if (th) CloseHandle(th);
-    else { free(job->pids); free(job); }
+    else { free(job->pids); free(job); return 0; }
     return 1;
 }
 
