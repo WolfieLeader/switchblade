@@ -1,6 +1,6 @@
 // Alert-only floating resource HUD pill (libs/switchblade_host/mac/mac_hud.m):
 // Lightweight 5 s background counter check with zero AppKit work under normal load;
-// smoothly fades in a click-through frosted pill on CPU/temp/memory spikes or manual toggle.
+// smoothly fades in a draggable frosted pill with a dismiss button on CPU/temp/memory spikes or manual toggle.
 #if !__has_feature(objc_arc)
 #error "libs/switchblade_host/mac requires -fobjc-arc"
 #endif
@@ -17,6 +17,7 @@
 #include <net/if_dl.h>
 #include <net/route.h>
 #include <os/lock.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +37,7 @@ typedef struct {
     int cpu_high_streak;
     int normal_streak;
     bool spike_visible;
+    bool spike_dismissed;
 } HudSampleState;
 
 static os_unfair_lock g_hud_lock = OS_UNFAIR_LOCK_INIT;
@@ -48,7 +50,182 @@ static _Atomic bool g_hud_pinned = false;
 static NSPanel *g_hud_panel = nil;
 static NSTextField *g_hud_label = nil;
 static NSView *g_hud_dot = nil;
-static bool g_hud_currently_shown = false;
+static NSButton *g_hud_close_btn = nil;
+static _Atomic bool g_hud_currently_shown = false;
+static bool g_hud_has_custom_pos = false;
+static NSPoint g_hud_custom_origin = { 0.0, 0.0 };
+static CGFloat g_hud_custom_right_x = 0.0;
+static bool g_hud_right_anchor = false;
+static bool g_hud_dragging = false;
+static bool g_hud_last_bottom = false;
+
+static void hud_apply_ui_main(bool show, NSString *text, int severity, bool bottom);
+
+static void hud_dismiss_from_ui_main(void) {
+    atomic_store(&g_hud_pinned, false);
+    os_unfair_lock_lock(&g_hud_lock);
+    if (g_hud_st.spike_visible) g_hud_st.spike_dismissed = true;
+    os_unfair_lock_unlock(&g_hud_lock);
+    hud_apply_ui_main(false, @"", 0, g_hud_last_bottom);
+}
+
+static NSScreen *hud_screen_for_point(NSPoint pt) {
+    for (NSScreen *s in [NSScreen screens]) {
+        if (NSPointInRect(pt, s.frame)) return s;
+    }
+    return [NSScreen mainScreen];
+}
+
+static void hud_position_panel_main(CGFloat w, CGFloat h, bool bottom) {
+    if (!g_hud_panel) return;
+    if (g_hud_has_custom_pos) {
+        NSPoint probe = NSMakePoint(g_hud_custom_origin.x + w * 0.5, g_hud_custom_origin.y + h * 0.5);
+        NSScreen *scr = hud_screen_for_point(probe);
+        if (!scr) return;
+        NSRect vf = scr.visibleFrame;
+        CGFloat x = g_hud_right_anchor ? (g_hud_custom_right_x - w) : g_hud_custom_origin.x;
+        CGFloat y = g_hud_custom_origin.y;
+        CGFloat min_x = vf.origin.x + 6.0;
+        CGFloat max_x = vf.origin.x + vf.size.width - w - 6.0;
+        CGFloat min_y = vf.origin.y + 6.0;
+        CGFloat max_y = vf.origin.y + vf.size.height - h - 6.0;
+        if (max_x < min_x) max_x = min_x;
+        if (max_y < min_y) max_y = min_y;
+        if (x < min_x) x = min_x;
+        if (x > max_x) x = max_x;
+        if (y < min_y) y = min_y;
+        if (y > max_y) y = max_y;
+        g_hud_custom_origin = NSMakePoint(x, y);
+        g_hud_custom_right_x = x + w;
+        [g_hud_panel setFrame:NSMakeRect(x, y, w, h) display:YES];
+        return;
+    }
+
+    NSScreen *scr = [NSScreen mainScreen];
+    if (!scr) return;
+    NSRect vf = scr.visibleFrame;
+    CGFloat top_inset = (scr.frame.origin.y + scr.frame.size.height) - (vf.origin.y + vf.size.height);
+    CGFloat safe_top = 0.0;
+    if (@available(macOS 12.0, *)) safe_top = scr.safeAreaInsets.top;
+    CGFloat top_pad = (top_inset < 1.0) ? fmax(safe_top + 10.0, 34.0) : 10.0;
+    CGFloat x = vf.origin.x + vf.size.width - w - 14.0;
+    CGFloat y = bottom ? (vf.origin.y + 14.0) : (vf.origin.y + vf.size.height - h - top_pad);
+    [g_hud_panel setFrame:NSMakeRect(x, y, w, h) display:YES];
+}
+
+@interface SBHudCloseButton : NSButton
+@end
+
+@implementation SBHudCloseButton {
+    NSTrackingArea *_track;
+}
+
+- (BOOL)acceptsFirstMouse:(NSEvent *)event {
+    (void)event;
+    return YES;
+}
+
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (_track) [self removeTrackingArea:_track];
+    _track = [[NSTrackingArea alloc]
+        initWithRect:self.bounds
+             options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect
+               owner:self
+            userInfo:nil];
+    [self addTrackingArea:_track];
+}
+
+- (void)mouseEntered:(NSEvent *)event {
+    (void)event;
+    self.contentTintColor = [NSColor colorWithWhite:1.0 alpha:0.95];
+    self.layer.backgroundColor = [[NSColor colorWithWhite:1.0 alpha:0.16] CGColor];
+}
+
+- (void)mouseExited:(NSEvent *)event {
+    (void)event;
+    self.contentTintColor = [NSColor colorWithWhite:1.0 alpha:0.50];
+    self.layer.backgroundColor = [[NSColor clearColor] CGColor];
+}
+
+- (void)sbHudCloseClicked:(id)sender {
+    (void)sender;
+    hud_dismiss_from_ui_main();
+}
+@end
+
+@interface SBHudContentView : NSVisualEffectView
+@end
+
+@implementation SBHudContentView {
+    NSPoint _dragStartMouse;
+    NSPoint _dragStartOrigin;
+    BOOL _moved;
+}
+
+- (BOOL)acceptsFirstMouse:(NSEvent *)event {
+    (void)event;
+    return YES;
+}
+
+- (void)mouseDown:(NSEvent *)event {
+    if (event.clickCount == 2) {
+        g_hud_has_custom_pos = false;
+        g_hud_dragging = false;
+        NSRect f = self.window.frame;
+        hud_position_panel_main(f.size.width, f.size.height, g_hud_last_bottom);
+        return;
+    }
+    _dragStartMouse = [NSEvent mouseLocation];
+    _dragStartOrigin = self.window.frame.origin;
+    _moved = NO;
+    g_hud_dragging = true;
+}
+
+- (void)mouseDragged:(NSEvent *)event {
+    (void)event;
+    if (!g_hud_dragging || !self.window) return;
+    NSPoint cur = [NSEvent mouseLocation];
+    CGFloat dx = cur.x - _dragStartMouse.x;
+    CGFloat dy = cur.y - _dragStartMouse.y;
+    if (fabs(dx) > 1.0 || fabs(dy) > 1.0) _moved = YES;
+    NSRect f = self.window.frame;
+    CGFloat nx = _dragStartOrigin.x + dx;
+    CGFloat ny = _dragStartOrigin.y + dy;
+    NSScreen *scr = hud_screen_for_point(cur);
+    if (scr) {
+        NSRect vf = scr.visibleFrame;
+        CGFloat min_x = vf.origin.x + 4.0;
+        CGFloat max_x = vf.origin.x + vf.size.width - f.size.width - 4.0;
+        CGFloat min_y = vf.origin.y + 4.0;
+        CGFloat max_y = vf.origin.y + vf.size.height - f.size.height - 4.0;
+        if (max_x < min_x) max_x = min_x;
+        if (max_y < min_y) max_y = min_y;
+        if (nx < min_x) nx = min_x;
+        if (nx > max_x) nx = max_x;
+        if (ny < min_y) ny = min_y;
+        if (ny > max_y) ny = max_y;
+    }
+    [self.window setFrameOrigin:NSMakePoint(nx, ny)];
+}
+
+- (void)mouseUp:(NSEvent *)event {
+    (void)event;
+    if (!g_hud_dragging) return;
+    g_hud_dragging = false;
+    if (_moved && self.window) {
+        NSRect f = self.window.frame;
+        g_hud_has_custom_pos = true;
+        g_hud_custom_origin = f.origin;
+        g_hud_custom_right_x = f.origin.x + f.size.width;
+        NSScreen *scr = self.window.screen ?: [NSScreen mainScreen];
+        if (scr) {
+            CGFloat mid = scr.visibleFrame.origin.x + scr.visibleFrame.size.width * 0.5;
+            g_hud_right_anchor = (f.origin.x + f.size.width * 0.5) >= mid;
+        }
+    }
+}
+@end
 
 static void hud_read_cpu_totals(uint64_t *out_busy, uint64_t *out_total) {
     *out_busy = 0;
@@ -169,14 +346,16 @@ static bool hud_is_frontmost_fullscreen(NSScreen *scr) {
 }
 
 static void hud_apply_ui_main(bool show, NSString *text, int severity, bool bottom) {
+    g_hud_last_bottom = bottom;
     if (!show) {
-        if (g_hud_panel && g_hud_currently_shown) {
-            g_hud_currently_shown = false;
+        if (g_hud_panel && atomic_load(&g_hud_currently_shown)) {
+            atomic_store(&g_hud_currently_shown, false);
+            g_hud_dragging = false;
             [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
                 ctx.duration = 0.22;
                 g_hud_panel.animator.alphaValue = 0.0;
             } completionHandler:^{
-                if (!g_hud_currently_shown) [g_hud_panel orderOut:nil];
+                if (!atomic_load(&g_hud_currently_shown)) [g_hud_panel orderOut:nil];
             }];
         }
         return;
@@ -186,15 +365,16 @@ static void hud_apply_ui_main(bool show, NSString *text, int severity, bool bott
     if (!scr) return;
     CGFloat top_inset = (scr.frame.origin.y + scr.frame.size.height) - (scr.visibleFrame.origin.y + scr.visibleFrame.size.height);
     if (top_inset < 1.0 && !atomic_load(&g_hud_pinned) && hud_is_frontmost_fullscreen(scr)) {
-        if (g_hud_panel && g_hud_currently_shown) {
-            g_hud_currently_shown = false;
+        if (g_hud_panel && atomic_load(&g_hud_currently_shown)) {
+            atomic_store(&g_hud_currently_shown, false);
+            g_hud_dragging = false;
             [g_hud_panel orderOut:nil];
         }
         return;
     }
 
     if (!g_hud_panel) {
-        NSRect init_r = NSMakeRect(0, 0, 290, 28);
+        NSRect init_r = NSMakeRect(0, 0, 310, 28);
         NSPanel *p = [[NSPanel alloc] initWithContentRect:init_r
                                                 styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                                                   backing:NSBackingStoreBuffered
@@ -202,14 +382,16 @@ static void hud_apply_ui_main(bool show, NSString *text, int severity, bool bott
         p.opaque = NO;
         p.backgroundColor = [NSColor clearColor];
         p.hasShadow = YES;
-        p.ignoresMouseEvents = YES;
+        p.ignoresMouseEvents = NO;
+        p.becomesKeyOnlyIfNeeded = YES;
+        p.hidesOnDeactivate = NO;
         p.level = NSStatusWindowLevel;
         p.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces
                              | NSWindowCollectionBehaviorStationary
                              | NSWindowCollectionBehaviorIgnoresCycle;
         p.alphaValue = 0.0;
 
-        NSVisualEffectView *ve = [[NSVisualEffectView alloc] initWithFrame:init_r];
+        SBHudContentView *ve = [[SBHudContentView alloc] initWithFrame:init_r];
         ve.material = NSVisualEffectMaterialHUDWindow;
         ve.blendingMode = NSVisualEffectBlendingModeBehindWindow;
         ve.state = NSVisualEffectStateActive;
@@ -229,13 +411,37 @@ static void hud_apply_ui_main(bool show, NSString *text, int severity, bool bott
         lbl.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightMedium];
         lbl.textColor = [NSColor colorWithWhite:0.96 alpha:0.95];
         lbl.lineBreakMode = NSLineBreakByClipping;
-        lbl.frame = NSMakeRect(24, 5, 256, 18);
+        lbl.frame = NSMakeRect(24, 6, 256, 16);
         [ve addSubview:lbl];
+
+        SBHudCloseButton *close_btn = [[SBHudCloseButton alloc] initWithFrame:NSMakeRect(287, 5, 18, 18)];
+        close_btn.bordered = NO;
+        close_btn.bezelStyle = NSBezelStyleRegularSquare;
+        close_btn.buttonType = NSButtonTypeMomentaryChange;
+        close_btn.wantsLayer = YES;
+        close_btn.layer.cornerRadius = 9.0;
+        close_btn.layer.backgroundColor = [[NSColor clearColor] CGColor];
+        close_btn.toolTip = @"Hide HUD (drag pill to move, double-click to reset)";
+        close_btn.target = close_btn;
+        close_btn.action = @selector(sbHudCloseClicked:);
+        NSImage *xmark = [NSImage imageWithSystemSymbolName:@"xmark" accessibilityDescription:@"Hide Resource HUD"];
+        if (xmark) {
+            NSImageSymbolConfiguration *sym_cfg = [NSImageSymbolConfiguration configurationWithPointSize:9.0 weight:NSFontWeightBold];
+            close_btn.image = [xmark imageWithSymbolConfiguration:sym_cfg];
+            close_btn.imagePosition = NSImageOnly;
+            close_btn.contentTintColor = [NSColor colorWithWhite:1.0 alpha:0.50];
+        } else {
+            close_btn.title = @"×";
+            close_btn.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium];
+            close_btn.contentTintColor = [NSColor colorWithWhite:1.0 alpha:0.50];
+        }
+        [ve addSubview:close_btn];
 
         p.contentView = ve;
         g_hud_panel = p;
         g_hud_dot = dot;
         g_hud_label = lbl;
+        g_hud_close_btn = close_btn;
     }
 
     NSColor *dot_col = (severity >= 2) ? [NSColor systemRedColor]
@@ -244,21 +450,19 @@ static void hud_apply_ui_main(bool show, NSString *text, int severity, bool bott
     g_hud_dot.layer.backgroundColor = dot_col.CGColor;
     g_hud_label.stringValue = text;
     [g_hud_label sizeToFit];
-    CGFloat w = ceil(g_hud_label.frame.size.width) + 36.0;
-    if (w < 140.0) w = 140.0;
+    CGFloat lbl_w = ceil(g_hud_label.frame.size.width) + 2.0;
+    CGFloat w = lbl_w + 54.0;
+    if (w < 160.0) w = 160.0;
     CGFloat h = 28.0;
-    g_hud_label.frame = NSMakeRect(24, 6, ceil(g_hud_label.frame.size.width) + 2.0, 16);
+    g_hud_label.frame = NSMakeRect(24, 6, lbl_w, 16);
+    g_hud_close_btn.frame = NSMakeRect(w - 23.0, 5.0, 18.0, 18.0);
 
-    NSRect vf = scr.visibleFrame;
-    CGFloat safe_top = 0.0;
-    if (@available(macOS 12.0, *)) safe_top = scr.safeAreaInsets.top;
-    CGFloat top_pad = (top_inset < 1.0) ? fmax(safe_top + 10.0, 34.0) : 10.0;
-    CGFloat x = vf.origin.x + vf.size.width - w - 14.0;
-    CGFloat y = bottom ? (vf.origin.y + 14.0) : (vf.origin.y + vf.size.height - h - top_pad);
-    [g_hud_panel setFrame:NSMakeRect(x, y, w, h) display:YES];
+    if (!g_hud_dragging) {
+        hud_position_panel_main(w, h, bottom);
+    }
 
-    if (!g_hud_currently_shown) {
-        g_hud_currently_shown = true;
+    if (!atomic_load(&g_hud_currently_shown)) {
+        atomic_store(&g_hud_currently_shown, true);
         [g_hud_panel orderFrontRegardless];
         [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
             ctx.duration = 0.18;
@@ -339,11 +543,12 @@ static void hud_poll_once(bool force_ui) {
         g_hud_st.normal_streak++;
         if (g_hud_st.normal_streak >= 2) {
             g_hud_st.spike_visible = false;
+            g_hud_st.spike_dismissed = false;
             g_hud_st.normal_streak = 0;
         }
     }
 
-    show_now = pinned || g_hud_st.spike_visible;
+    show_now = pinned || (g_hud_st.spike_visible && !g_hud_st.spike_dismissed);
     if (pressure >= 4 || temp_x10 >= (cfg.hud_temp_threshold + 5) * 10 || cpu_x10 >= 950u) {
         severity = 2;
     } else if (raw_spike) {
@@ -351,7 +556,7 @@ static void hud_poll_once(bool force_ui) {
     }
     os_unfair_lock_unlock(&g_hud_lock);
 
-    if (!show_now && !force_ui && !g_hud_currently_shown) return;
+    if (!show_now && !force_ui && !atomic_load(&g_hud_currently_shown)) return;
 
     char tx_s[24], rx_s[24], msg[160];
     hud_fmt_rate(tx_bps, tx_s, sizeof(tx_s));
@@ -410,7 +615,9 @@ void switchblade_mac_hud_stop(void) {
             g_hud_panel = nil;
             g_hud_label = nil;
             g_hud_dot = nil;
-            g_hud_currently_shown = false;
+            g_hud_close_btn = nil;
+            g_hud_dragging = false;
+            atomic_store(&g_hud_currently_shown, false);
         }
     });
 }
@@ -419,6 +626,11 @@ uint64_t switchblade_mac_tweaks_toggle_hud(void) {
     if (!switchblade_mac_tweaks_is_running()) return 0uLL;
     bool next = !atomic_load(&g_hud_pinned);
     atomic_store(&g_hud_pinned, next);
+    if (next) {
+        os_unfair_lock_lock(&g_hud_lock);
+        g_hud_st.spike_dismissed = false;
+        os_unfair_lock_unlock(&g_hud_lock);
+    }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         @autoreleasepool { hud_poll_once(true); }
     });
