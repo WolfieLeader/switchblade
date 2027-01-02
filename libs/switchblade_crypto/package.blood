@@ -1,0 +1,13 @@
+/// Desktop `crypto.Crypto` backend wiring: binds `crypto.awslc` (AWS-LC) for native builds.
+/// `scripts/web-host.sh` swaps this member for `tools/web/crypto_stub` on `wasm32-unknown-unknown`.
+Package {
+    name: "switchblade_crypto"
+    caps: [.Random]
+    deps: [
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "crypto.awslc", source: .Blood, caps: [.Random], allow_ffi: true }
+    ]
+    batches: [
+        Batch { name: "switchblade_crypto", include: ["libs/switchblade_crypto/*.blood"] }
+    ]
+}

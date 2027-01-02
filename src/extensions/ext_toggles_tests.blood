@@ -276,7 +276,7 @@ test "Linux lists its own packs under Extensions with no macOS words" {
         assert r.key != "ext:cleanshot" && r.key != "ext:speedtest"
         assert !std.text.contains(r.detail, "Mac") && !std.text.contains(r.title, "Finder")
     }
-    assert settings_sections_for(Platform.Linux).len() == 9
+    assert settings_sections_for(Platform.Linux).len() == 7
 }
 
 test "Extensions keeps the Root app icon on a folded pack and badges command rows at the same size" {
@@ -413,7 +413,7 @@ test "AI search, alias and hotkey resolve the same personal prompt across remova
             app_refresh_results(mut st, mut vs, host)
             assert et_has_row(st, key) && et_has_row(st, "ext:ai/explain")
             app_run_custom_hotkey(mut st, mut vs, host, 0, 40)
-            assert st.live.ai.seq == 1 && st.overlay.toast == "Pasted Polish Text"
+            assert st.live.ai.seq == 1 && st.overlay.toast == "Replaced"
         }
     }
 }

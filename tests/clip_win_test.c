@@ -17,9 +17,12 @@
 #include <string.h>
 #include <wchar.h>
 
+#define SB_CLIP_WIN_CORE_TEST_EMBED
+#include "clip_win_core_test.c"
+
 // ---- Fake clipboard & Win32 state ----
 #define FAKE_FMT_BASE 0xC100u
-#define FAKE_FMT_MAX  32u
+#define FAKE_FMT_MAX  64u
 #define FAKE_SLOT_MAX 32u
 
 typedef struct {
@@ -39,6 +42,9 @@ static size_t g_slot_count = 0u;
 
 static DWORD g_fake_seq = 1u;
 static DWORD g_fake_seq_bump_on_get = 0u;
+static bool g_fake_lock_failure = false;
+static bool g_fake_debug = false;
+static char g_fake_trace[256];
 static int g_fake_open_fail_remaining = 0;
 static int g_fake_open_calls = 0;
 static HWND g_fake_last_open_owner = NULL;
@@ -97,6 +103,29 @@ static BOOL fake_IsClipboardFormatAvailable(UINT fmt) {
     return FALSE;
 }
 
+static UINT fake_EnumClipboardFormats(UINT fmt) {
+    if (g_slot_count == 0u) return 0u;
+    if (fmt == 0u) return g_slots[0].fmt;
+    for (size_t i = 0u; i + 1u < g_slot_count; i++) {
+        if (g_slots[i].fmt == fmt) return g_slots[i + 1u].fmt;
+    }
+    return 0u;
+}
+
+static int fake_GetClipboardFormatNameW(UINT fmt, LPWSTR buf, int cap) {
+    if (!buf || cap <= 0) return 0;
+    for (size_t i = 0u; i < g_fmt_count; i++) {
+        if (g_fmts[i].id == fmt) {
+            size_t n = wcslen(g_fmts[i].name);
+            if (n >= (size_t)cap) n = (size_t)cap - 1u;
+            memcpy(buf, g_fmts[i].name, n * sizeof(wchar_t));
+            buf[n] = 0;
+            return (int)n;
+        }
+    }
+    return 0;
+}
+
 static HANDLE fake_GetClipboardData(UINT fmt) {
     if (g_fake_seq_bump_on_get != 0u) {
         g_fake_seq += g_fake_seq_bump_on_get;
@@ -127,6 +156,24 @@ static DWORD fake_GetClipboardSequenceNumber(void) { return g_fake_seq; }
 static HWND fake_GetClipboardOwner(void) { return g_fake_clip_owner; }
 static HWND fake_GetForegroundWindow(void) { return NULL; }
 static BOOL fake_IsWindow(HWND w) { return w == g_fake_panel_hwnd; }
+
+static void *fake_GlobalLock(HGLOBAL h) {
+    if (g_fake_lock_failure) {
+        SetLastError(ERROR_LOCK_FAILED);
+        return NULL;
+    }
+    return GlobalLock(h);
+}
+
+static DWORD fake_GetEnvironmentVariableA(const char *name, char *out, DWORD cap) {
+    if (!g_fake_debug || strcmp(name, "SWITCHBLADE_DEBUG") != 0 || cap < 2u) return 0u;
+    memcpy(out, "1", 2u);
+    return 1u;
+}
+
+static void fake_OutputDebugStringA(const char *line) {
+    snprintf(g_fake_trace, sizeof(g_fake_trace), "%s", line);
+}
 
 static VOID fake_Sleep(DWORD ms) {
     g_fake_slept_ms += ms;
@@ -261,7 +308,12 @@ uint64_t switchblade_mac_write_private_file(const uint8_t *path, uint64_t path_l
 #define CloseClipboard             fake_CloseClipboard
 #define EmptyClipboard             fake_EmptyClipboard
 #define IsClipboardFormatAvailable fake_IsClipboardFormatAvailable
+#define EnumClipboardFormats       fake_EnumClipboardFormats
+#define GetClipboardFormatNameW    fake_GetClipboardFormatNameW
 #define GetClipboardData           fake_GetClipboardData
+#define GlobalLock                 fake_GlobalLock
+#define GetEnvironmentVariableA    fake_GetEnvironmentVariableA
+#define OutputDebugStringA         fake_OutputDebugStringA
 #define SetClipboardData           fake_SetClipboardData
 #define RegisterClipboardFormatW   fake_RegisterClipboardFormatW
 #define GetClipboardSequenceNumber fake_GetClipboardSequenceNumber
@@ -278,6 +330,7 @@ uint64_t switchblade_mac_write_private_file(const uint8_t *path, uint64_t path_l
 #define PostQuitMessage               fake_PostQuitMessage
 #define CLIP_WIN_TEST_HOOKS
 
+#include "clip_blob_mem.c"
 #include "clip_win.c"
 
 static int g_failures = 0;
@@ -293,6 +346,9 @@ static void reset_all(void) {
     fake_clear_slots();
     g_fake_seq = 10u;
     g_fake_seq_bump_on_get = 0u;
+    g_fake_lock_failure = false;
+    g_fake_debug = false;
+    g_fake_trace[0] = 0;
     g_fake_open_fail_remaining = 0;
     g_fake_open_calls = 0;
     g_fake_last_open_owner = NULL;
@@ -480,6 +536,102 @@ static void test_secret_markers_and_owner_hwnd(void) {
     CHECK(n == 10u && strcmp((const char *)buf, "local-only") == 0);
 }
 
+static void test_read_clipboard_for_paste_markers(void) {
+    static const uint8_t kEmpty[1] = { 0 };
+    DWORD zero = 0u;
+    uint8_t buf[64] = { 0 };
+    uint8_t src[128] = { 0 };
+
+    // Null buffer and cap < 2 guards stay intact.
+    reset_all();
+    fake_put_text(L"hello");
+    CHECK(switchblade_mac_read_clipboard_for_paste(42u, NULL, sizeof(buf)) == 0u);
+    CHECK(switchblade_mac_read_clipboard_for_paste(42u, buf, 0u) == 0u);
+    CHECK(switchblade_mac_read_clipboard_for_paste(42u, buf, 1u) == 0u);
+
+    // Dictation-style paste: ExcludeClipboardContentFromMonitorProcessing +
+    // CanIncludeInClipboardHistory == 0 + CanUploadToCloudClipboard == 0.
+    reset_all();
+    fake_put_text(L"hello from dictation");
+    fake_put_bytes(fake_RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing"), kEmpty, sizeof(kEmpty));
+    fake_put_bytes(fake_RegisterClipboardFormatW(L"CanIncludeInClipboardHistory"), &zero, sizeof(zero));
+    fake_put_bytes(fake_RegisterClipboardFormatW(L"CanUploadToCloudClipboard"), &zero, sizeof(zero));
+    CHECK(switchblade_mac_read_clipboard(42u, buf, sizeof(buf)) == 0u);
+    uint64_t n = switchblade_mac_read_clipboard_for_paste(42u, buf, sizeof(buf));
+    CHECK(n == 20u && strcmp((const char *)buf, "hello from dictation") == 0);
+    // Explicit paste must not record into history or mutate clipboard source provenance.
+    CHECK(clip_seen_seq() == 0u);
+    CHECK(g_last_text_hash == 0u);
+    CHECK(switchblade_mac_clipboard_source(42u, src, sizeof(src)) == 0u);
+    // History polling still rejects the same entry and marks its sequence seen.
+    CHECK(switchblade_mac_clipboard_poll(42u, buf, sizeof(buf)) == 0u);
+    CHECK(clip_seen_seq() == 10u);
+
+    // Clipboard Viewer Ignore, TransientType, and AutoGeneratedType combinations.
+    static const wchar_t *const kAllowedOnPaste[] = {
+        L"Clipboard Viewer Ignore",
+        L"org.nspasteboard.TransientType",
+    };
+    for (size_t i = 0u; i < sizeof(kAllowedOnPaste) / sizeof(kAllowedOnPaste[0]); i++) {
+        reset_all();
+        fake_put_text(L"transient");
+        fake_put_bytes(fake_RegisterClipboardFormatW(kAllowedOnPaste[i]), kEmpty, sizeof(kEmpty));
+        CHECK(switchblade_mac_read_clipboard(42u, buf, sizeof(buf)) == 0u);
+        n = switchblade_mac_read_clipboard_for_paste(42u, buf, sizeof(buf));
+        CHECK(n == 9u && strcmp((const char *)buf, "transient") == 0);
+    }
+
+    reset_all();
+    fake_put_text(L"auto-gen");
+    fake_put_bytes(fake_RegisterClipboardFormatW(L"org.nspasteboard.AutoGeneratedType"), kEmpty, sizeof(kEmpty));
+    fake_put_bytes(fake_RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing"), kEmpty, sizeof(kEmpty));
+    CHECK(switchblade_mac_read_clipboard(42u, buf, sizeof(buf)) == 0u);
+    n = switchblade_mac_read_clipboard_for_paste(42u, buf, sizeof(buf));
+    CHECK(n == 8u && strcmp((const char *)buf, "auto-gen") == 0);
+
+    // Malformed (short) CanIncludeInClipboardHistory blocks strict reads, allows explicit paste.
+    reset_all();
+    fake_put_text(L"short-hist");
+    fake_put_bytes(fake_RegisterClipboardFormatW(L"CanIncludeInClipboardHistory"), kEmpty, sizeof(kEmpty));
+    CHECK(switchblade_mac_read_clipboard(42u, buf, sizeof(buf)) == 0u);
+    n = switchblade_mac_read_clipboard_for_paste(42u, buf, sizeof(buf));
+    CHECK(n == 10u && strcmp((const char *)buf, "short-hist") == 0);
+
+    // Rich reads stay strict on monitor-excluded entries.
+    reset_all();
+    fake_put_text(L"rich");
+    fake_put_bytes(fake_RegisterClipboardFormatW(L"Rich Text Format"), "{\\rtf1 hi}", 11u);
+    fake_put_bytes(fake_RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing"), kEmpty, sizeof(kEmpty));
+    g_seen_seq = g_fake_seq;
+    CHECK(switchblade_mac_clipboard_read_rich(42u, 0u, buf, sizeof(buf)) == 0u);
+
+    // Concealed, restored, and password-manager markers stay blocked even when paired with transient markers.
+    static const wchar_t *const kBlockedOnPaste[] = {
+        L"org.nspasteboard.ConcealedType",
+        L"org.nspasteboard.RestoredType",
+        L"org.keepassxc.ClipboardEntry",
+        L"com.agilebits.onepassword",
+        L"COM.AGILEBITS.ONEPASSWORD.secret",
+        L"com.lastpass.entry",
+    };
+    for (size_t i = 0u; i < sizeof(kBlockedOnPaste) / sizeof(kBlockedOnPaste[0]); i++) {
+        reset_all();
+        fake_put_text(L"top-secret");
+        fake_put_bytes(fake_RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing"), kEmpty, sizeof(kEmpty));
+        fake_put_bytes(fake_RegisterClipboardFormatW(L"org.nspasteboard.TransientType"), kEmpty, sizeof(kEmpty));
+        fake_put_bytes(fake_RegisterClipboardFormatW(L"CanIncludeInClipboardHistory"), &zero, sizeof(zero));
+        fake_put_bytes(fake_RegisterClipboardFormatW(kBlockedOnPaste[i]), kEmpty, sizeof(kEmpty));
+        CHECK(switchblade_mac_read_clipboard(42u, buf, sizeof(buf)) == 0u);
+        CHECK(switchblade_mac_read_clipboard_for_paste(42u, buf, sizeof(buf)) == 0u);
+    }
+
+    // Switchblade's own secret write marks ConcealedType and stays blocked on explicit paste.
+    reset_all();
+    CHECK(switchblade_mac_clipboard_set_secret((const uint8_t *)"pw", 2u) == 1u);
+    CHECK(switchblade_mac_read_clipboard(42u, buf, sizeof(buf)) == 0u);
+    CHECK(switchblade_mac_read_clipboard_for_paste(42u, buf, sizeof(buf)) == 0u);
+}
+
 // Minimal 1x1 PNG header (signature + IHDR) matching clip_png_dims.
 static const uint8_t kTinyPng[33] = {
     0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A,
@@ -637,6 +789,74 @@ static void test_busy_text_not_swallowed_by_image_poll(void) {
     n = switchblade_mac_clipboard_poll(42u, buf, sizeof(buf));
     CHECK(n == 10u && strcmp((const char *)buf, "raced-text") == 0);
     CHECK(clip_seen_seq() == 11u);
+}
+
+static void test_advertised_text_retry(void) {
+    uint8_t buf[128] = { 0 };
+    const uint8_t dir[] = "C:/tmp/clip-images";
+    reset_all();
+    g_listener_hwnd = g_fake_listener_hwnd;
+    fake_SetClipboardData(CF_UNICODETEXT, NULL);
+    CHECK(switchblade_mac_clipboard_poll(42u, buf, sizeof(buf)) == 0u);
+    CHECK(g_fake_post_msg_calls == 1 && clip_seen_seq() == 0u);
+    CHECK(g_fake_trace[0] == 0);
+    CHECK(switchblade_mac_clipboard_poll_image(42u, dir, sizeof(dir) - 1u, buf, sizeof(buf)) == 0u);
+    CHECK(g_fake_open_calls == 1);
+
+    // The handle appears, but is unreadable for one more poll. Neither failure changes the sequence.
+    fake_put_text(L"synthetic");
+    g_fake_lock_failure = true;
+    g_fake_debug = true;
+    CHECK(switchblade_mac_clipboard_poll(42u, buf, sizeof(buf)) == 0u);
+    CHECK(g_fake_post_msg_calls == 2 && clip_seen_seq() == 0u);
+    CHECK(strstr(g_fake_trace, "status=retry") != NULL);
+    g_fake_lock_failure = false;
+    memcpy(g_src_bundle, "old.exe", 8u);
+    memcpy(g_src_name, "old", 4u);
+    CHECK(switchblade_mac_clipboard_poll(42u, buf, sizeof(buf)) == 9u);
+    CHECK(clip_seen_seq() == 10u && strcmp((char *)buf, "synthetic") == 0);
+    CHECK(switchblade_mac_clipboard_source(42u, buf, sizeof(buf)) == 0u);
+    CHECK(strcmp(g_fake_trace, "switchblade: clip seq=10 seen=0 status=ok has_image=0 "
+                 "has_unicode=1 n=9 self_owned=0 fresh=1 error=0 blocked_reason=none\n") == 0);
+    CHECK(switchblade_mac_clipboard_poll(42u, buf, sizeof(buf)) == 0u);
+
+    // Recheck policy on every attempt. A newly visible exclusion wins over delayed text.
+    g_fake_seq++;
+    fake_SetClipboardData(CF_UNICODETEXT, NULL);
+    CHECK(switchblade_mac_clipboard_poll(42u, buf, sizeof(buf)) == 0u);
+    fake_put_text(L"synthetic");
+    fake_put_bytes(fake_RegisterClipboardFormatW(L"Clipboard Viewer Ignore"), NULL, 0u);
+    CHECK(switchblade_mac_clipboard_poll(42u, buf, sizeof(buf)) == 0u);
+    CHECK(clip_seen_seq() == 11u && strstr(g_fake_trace, "blocked_reason=monitor") != NULL);
+}
+
+static void test_advertised_text_exhaustion(void) {
+    const uint8_t dir[] = "C:/tmp/clip-images";
+    uint8_t buf[128] = { 0 };
+    for (int image = 0; image <= 1; image++) {
+        reset_all();
+        g_listener_host = 42u;
+        g_listener_hwnd = g_fake_listener_hwnd;
+        fake_SetClipboardData(CF_UNICODETEXT, NULL);
+        if (image) fake_put_bytes(fake_RegisterClipboardFormatW(L"PNG"), kTinyPng, sizeof(kTinyPng));
+        for (unsigned i = 0; i < CLIP_RETRY_MAX; i++) {
+            (void)clip_listener_wndproc(g_fake_listener_hwnd, WM_CLIPBOARDUPDATE, 0u, 0);
+            CHECK(switchblade_mac_clipboard_poll(42u, buf, sizeof(buf)) == 0u);
+            CHECK(switchblade_mac_clipboard_poll_image(42u, dir, sizeof(dir) - 1u, buf, sizeof(buf)) == 0u);
+            CHECK(clip_seen_seq() == 0u);
+        }
+        CHECK(switchblade_mac_clipboard_poll(42u, buf, sizeof(buf)) == 0u);
+        CHECK(g_fake_post_msg_calls == (int)CLIP_RETRY_MAX);
+        CHECK(clip_seen_seq() == (image ? 0u : 10u));
+        if (image) CHECK(switchblade_mac_clipboard_poll_image(42u, dir, sizeof(dir) - 1u, buf, sizeof(buf)) > 0u);
+        CHECK(clip_seen_seq() == 10u);
+    }
+
+    reset_all();
+    g_listener_hwnd = g_fake_listener_hwnd;
+    fake_put_text(L"");
+    CHECK(switchblade_mac_clipboard_poll(42u, buf, sizeof(buf)) == 0u);
+    CHECK(g_fake_post_msg_calls == 0 && clip_seen_seq() == 10u);
 }
 
 static bool fake_text_equals(const wchar_t *expected) {
@@ -1000,6 +1220,37 @@ static void test_tall_png_copies_back_without_oversized_dib(void) {
     }
 }
 
+static void test_write_rich_wraps_bare_cf_html(void) {
+    // Bare plugin HTML gets a valid CF_HTML header with exact fragment offsets (#1776).
+    reset_all();
+    const char *frag = "<b>bold</b>";
+    CHECK(switchblade_mac_write_clipboard_rich(
+        42u, (const uint8_t *)"bold", 4u, NULL, 0u,
+        (const uint8_t *)frag, (uint64_t)strlen(frag)) == 1u);
+    g_seen_seq = g_fake_seq;
+    uint8_t buf[512] = { 0 };
+    uint64_t got = switchblade_mac_clipboard_read_rich(42u, 1u, buf, sizeof(buf));
+    size_t want_len = sb_win_clip_cf_html_size(strlen(frag));
+    CHECK(got == (uint64_t)want_len);
+    CHECK(sb_win_clip_has_cf_html_header(buf, (size_t)got));
+    CHECK(memcmp(buf + SB_WIN_CF_HTML_HEADER_LEN + SB_WIN_CF_HTML_PREFIX_LEN,
+                 frag, strlen(frag)) == 0);
+
+    // Already-wrapped CF_HTML captured from another Windows app is preserved verbatim.
+    reset_all();
+    const char *native =
+        "Version:1.0\r\nStartHTML:0000000055\r\nEndHTML:0000000075\r\n"
+        "<html><b>hi</b></html>";
+    size_t nlen = strlen(native);
+    CHECK(switchblade_mac_write_clipboard_rich(
+        42u, (const uint8_t *)"hi", 2u, NULL, 0u,
+        (const uint8_t *)native, (uint64_t)nlen) == 1u);
+    g_seen_seq = g_fake_seq;
+    memset(buf, 0, sizeof(buf));
+    got = switchblade_mac_clipboard_read_rich(42u, 1u, buf, sizeof(buf));
+    CHECK(got == (uint64_t)nlen && memcmp(buf, native, nlen) == 0);
+}
+
 static void test_paste_back_skips_closed_recorded_target(void) {
     reset_all();
     g_fake_has_prev_window = 1;
@@ -1011,14 +1262,19 @@ int main(void) {
     test_paste_inputs();
     test_password_managers_and_shell_classes();
     test_open_backoff_busy_and_toctou();
+    run_clip_win_core_tests();
     test_secret_markers_and_owner_hwnd();
+    test_read_clipboard_for_paste_markers();
     test_write_normalizes_lf_to_crlf();
+    test_write_rich_wraps_bare_cf_html();
     test_image_poll_busy_toctou_and_private_write();
     test_recopy_after_delete_and_other_kind();
     test_image_size_cap_matches_write_limit();
     test_tall_png_copies_back_without_oversized_dib();
     test_listener_wake_retry_and_teardown();
     test_busy_text_not_swallowed_by_image_poll();
+    test_advertised_text_retry();
+    test_advertised_text_exhaustion();
     test_integrity_helper();
     test_paste_back_skips_closed_recorded_target();
     CHECK(g_fake_send_input_calls == 0);

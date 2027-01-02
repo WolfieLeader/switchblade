@@ -2,7 +2,7 @@
 namespace switchblade
 
 @derive(std.Json) priv struct CtlReadinessWire { ready: bool, socket: str, pid: u32, mode: str, demo: bool, headless: bool, viewport: Vec<u32> }
-@derive(std.Json) priv struct CtlQuicklinkWire { keyword: str, name: str, url: str, symbol: str, app: str, takes_query: bool, builtin: bool }
+@derive(std.Json) priv struct CtlQuicklinkWire { keyword: str, name: str, url: str, symbol: str, app: str, @std.Json(omit_empty: true) label: str = "", takes_query: bool, builtin: bool }
 @derive(std.Json) priv struct CtlSnippetWire { keyword: str, name: str, content: str, symbol: str }
 @derive(std.Json) priv struct CtlRowWire { kind: str, title: str, subtitle: str, url: str, copy_text: str, key: str }
 @derive(std.Json) priv struct CtlActiveTabWire { found: bool, url: str, title: str, browser: str }
@@ -19,9 +19,14 @@ pub fn ctl_err_json(msg: str) -> str {
     "{\"ok\":false,\"error\":${jstr(msg)}}"
 }
 
-/// True when `resp` carries a top-level `{"ok":true,...}` control envelope.
+/// True when `resp` carries a complete top-level `{"ok":true,...}` control envelope.
 priv fn ctl_response_is_ok(resp: str) -> bool {
-    std.text.starts_with(std.text.trim(resp), "{\"ok\":true")
+    let t = std.text.trim(resp)
+    if !std.text.starts_with(t, "{\"ok\":true") || !std.text.ends_with(t, "}") { return false }
+    match json_parse(t) {
+        .Some(v) => json_bool(v, "ok", false)
+        .None => false
+    }
 }
 
 /// Actual pixel dimensions `(w, h)` from a PNG's IHDR chunk, or None when not a valid PNG header.
@@ -95,7 +100,7 @@ pub enum ControlOp {
     Status, Inspect, Screenshot, LogsTail, Quit, Show, Hide, Pin, ReloadShaders, Reload, DevSet,
     Mode, Toast, ActiveTab, Search, Run, OpenUrl, Commands,
     QuicklinksList, QuicklinksAdd, QuicklinksRemove, QuicklinksSaveTab,
-    SnippetsList, SnippetsAdd, SnippetsRemove, Import, OpenCodeUrl, OpenCodePassword, AiModel,
+    SnippetsList, SnippetsAdd, SnippetsRemove, ClipboardIngest, Import, OpenCodeUrl, OpenCodePassword, AiModel,
     ConfigList, ConfigGet, ConfigSet, ConfigReset, Unknown,
 }
 
@@ -113,6 +118,7 @@ priv fn control_parse_op(op: str) -> ControlOp {
         "quicklinks.add" => ControlOp.QuicklinksAdd, "quicklinks.remove" => ControlOp.QuicklinksRemove,
         "quicklinks.save_tab" => ControlOp.QuicklinksSaveTab, "snippets.list" => ControlOp.SnippetsList,
         "snippets.add" => ControlOp.SnippetsAdd, "snippets.remove" => ControlOp.SnippetsRemove,
+        "clipboard.ingest" => ControlOp.ClipboardIngest,
         "import" => ControlOp.Import,
         "config.list" => ControlOp.ConfigList, "config.get" => ControlOp.ConfigGet,
         "config.set" => ControlOp.ConfigSet, "config.reset" => ControlOp.ConfigReset,
@@ -126,7 +132,7 @@ priv fn control_parse_op(op: str) -> ControlOp {
 priv fn ctl_quicklink_wire(link: Quicklink) -> CtlQuicklinkWire {
     CtlQuicklinkWire {
         keyword: link.keyword.clone(), name: link.name.clone(), url: link.url.clone(),
-        symbol: link.symbol.clone(), app: link.app.clone(), takes_query: quicklink_takes_query(link), builtin: quicklink_is_builtin(link.keyword_lower),
+        symbol: link.symbol.clone(), app: link.app.clone(), label: link.label.clone(), takes_query: quicklink_takes_query(link), builtin: quicklink_is_builtin(link.keyword_lower),
     }
 }
 
@@ -193,38 +199,10 @@ priv fn ctl_active_tab_wire(tab: Option<ActiveBrowserTab>) -> CtlActiveTabWire {
 }
 
 priv fn ctl_find_quicklink(links: Vec<Quicklink>, kw: str) -> Option<Quicklink> {
-    let low = std.text.lower(std.text.trim(kw))
-    for l in links {
-        if l.keyword_lower == low { return .Some(l.clone()) }
-    }
-    .None
+    let idx = quicklink_find_folded_idx(links, std.text.trim(kw)) ?? return .None
+    .Some(links[idx].clone())
 }
 
-/// Resolve a snippet selector for removal: prefer a case-insensitive keyword match over a name
-/// match so row order can never delete a differently-keyed snippet whose name matches, and refuse
-/// ambiguous matches instead of deleting the first row.
-priv fn ctl_find_snippet_by_kw(store: SnippetStore, kw: str) -> Result<SnippetId, str> {
-    let low = std.text.lower(std.text.trim(kw))
-    let kw_hit: Option<SnippetId> = .None
-    for s in store.items {
-        if s.keyword_lower.len() > 0 && s.keyword_lower == low {
-            if kw_hit is .Some { return .Err("ambiguous snippet keyword: $kw") }
-            kw_hit = .Some(s.id)
-        }
-    }
-    if kw_hit is .Some(id) { return .Ok(id) }
-    let name_hit: Option<SnippetId> = .None
-    for s in store.items {
-        if s.name_lower == low {
-            if name_hit is .Some { return .Err("ambiguous snippet name: $kw") }
-            name_hit = .Some(s.id)
-        }
-    }
-    match name_hit {
-        .Some(id) => .Ok(id)
-        .None => .Err("snippet not found: $kw")
-    }
-}
 
 priv fn ctl_ok_saved_quicklink(links: Vec<Quicklink>, kw: str) -> str {
     match ctl_find_quicklink(links, kw) {
@@ -273,29 +251,31 @@ priv fn ctl_mutate_quicklinks(
             let kw = json_str(req, "keyword")
             let orig = json_str(req, "orig_keyword")
             let prev = if std.text.trim(orig).len() > 0 { ctl_find_quicklink(links, orig) } else { Option<Quicklink>.None }
-            let (nm_in, sym_in, app_in) = match prev {
+            let (nm_in, sym_in, app_in, lbl_in) = match prev {
                 .Some(old) => (
                     ctl_opt_str(req, "name", old.name),
                     ctl_opt_str(req, "symbol", old.symbol),
                     ctl_opt_str(req, "app", old.app),
+                    ctl_opt_str(req, "label", old.label),
                 )
-                .None => (json_str(req, "name"), json_str(req, "symbol"), json_str(req, "app"))
+                .None => (json_str(req, "name"), json_str(req, "symbol"), json_str(req, "app"), json_str(req, "label"))
             }
+            let orig_kw = match prev { .Some(old) => old.keyword.clone(), .None => orig.clone() }
             let nm = if std.text.trim(nm_in).len() > 0 { nm_in } else { kw.clone() }
-            let (nx, err) = quicklinks_upsert(links, orig, QuicklinkInput { keyword: kw.clone(), name: nm.clone(), url: json_str(req, "url"), symbol: sym_in, app: app_in })
+            let (nx, err) = quicklinks_upsert(links, orig_kw, QuicklinkInput { keyword: kw.clone(), name: nm.clone(), url: json_str(req, "url"), symbol: sym_in, app: app_in, label: lbl_in })
             if err.len() > 0 { return CtlQuicklinkMutation { reply: ctl_err_json(err) } }
-            if prev is .Some { renamed = quicklink_rename_pair(orig, kw) }
+            if prev is .Some { renamed = quicklink_rename_pair(orig_kw, kw) }
             let rep = ctl_ok_saved_quicklink(nx, kw)
             (nx, kw, "", rep)
         }
         ControlOp.QuicklinksRemove => {
             let kw = json_trimmed(req, "keyword")
             if kw.len() == 0 { return CtlQuicklinkMutation { reply: ctl_err_json("keyword is required") } }
-            if ctl_find_quicklink(links, kw) is .None {
+            let .Some(found) = ctl_find_quicklink(links, kw) else {
                 return CtlQuicklinkMutation { reply: ctl_err_json("quicklink not found: $kw") }
             }
-            removed_kw = kw.clone()
-            (quicklinks_delete(links, kw), "", "", ctl_ok_json("{\"removed\":${jstr(kw)}}"))
+            removed_kw = found.keyword.clone()
+            (quicklinks_delete(links, found.keyword), "", "", ctl_ok_json("{\"removed\":${jstr(kw)}}"))
         }
         ControlOp.QuicklinksSaveTab => {
             let tab = host_read_active_browser_tab(host, mode) ?? return CtlQuicklinkMutation { reply: ctl_err_json("no active browser tab found") }
@@ -328,14 +308,15 @@ priv fn ctl_enter_named_mode(
 ) -> Option<str> needs { AppServices, std.sys.Clock, std.sys.Random } {
     let low = std.text.lower(std.text.trim(raw_mode))
     if onb_parse_mode_step(low) is .Some(step) {
-        if reveal && !st.visible { app_summon(mut st, mut vs, host, now_ns) }
-        app_enter_mode(mut st, mut vs, host, ViewMode.Onboarding)
+        if reveal && !st.visible { app_summon_mode(mut st, mut vs, host, ViewMode.Onboarding, now_ns) }
+        else { app_enter_mode(mut st, mut vs, host, ViewMode.Onboarding) }
         app_onboarding_go(mut st, step)
         .Some("onboarding")
     } else {
         let m = ViewMode.parse(raw_mode) ?? return .None
-        if reveal && !st.visible { app_summon(mut st, mut vs, host, now_ns) }
-        app_enter_mode(mut st, mut vs, host, m)
+        if reveal && !st.visible { app_summon_mode(mut st, mut vs, host, m, now_ns) }
+        else { app_enter_mode(mut st, mut vs, host, m) }
+        if dict_tab_for_mode_alias(low) is .Some(tab) { app_dict_select_tab(mut st, tab) }
         .Some(ctl_mode_name(st.mode))
     }
 }
@@ -419,6 +400,7 @@ priv fn ctl_dispatch_live(
         }
         ControlOp.Inspect => {
             let m_opt = json_trimmed(req, "mode")
+            if !st.overrides.opencode_enabled && ViewMode.parse(m_opt) is .Some(ViewMode.Chat) { return ctl_err_json(OC_DISABLED_TOAST) }
             if m_opt.len() > 0 && (ctl_enter_named_mode(mut st, mut vs, host, m_opt, false, now_ns) is .None) {
                 return ctl_err_json("unknown mode: $m_opt")
             }
@@ -429,28 +411,32 @@ priv fn ctl_dispatch_live(
         ControlOp.Screenshot => {
             let path = json_trimmed(req, "path")
             if path.len() == 0 { return ctl_err_json("path is required") }
-            let private_mode = st.mode is ViewMode.Clipboard || st.mode is ViewMode.Contacts || st.mode is ViewMode.Translate || st.mode is ViewMode.Scratchpad || st.mode is ViewMode.Snippets || st.mode is ViewMode.Chat || st.mode is ViewMode.Schedule || st.mode is ViewMode.Storage
-            if st.redacts_private() && (private_mode || root_has_contact(st) || root_has_clipboard(st) || root_has_snippet(st) || root_has_secret(st) || st.overlay.paste_deck.open || template_form_open(st) || script_output_open(st) || root_has_staged_create_event(st) || st.overlay.dev_inspect.open) {
+            let redact = st.redacts_private()
+            if redact && (ui_mode_redacts(st) || root_has_private_row(st) || st.overlay.paste_deck.open || template_form_open(st) || script_output_open(st) || root_has_staged_create_event(st) || st.overlay.dev_inspect.open) {
                 return ctl_err_json("privacy_gate: pass --allow-private or use --demo")
             }
-            let masked_root_clip = st.redacts_private() && (st.mode is ViewMode.Root || st.mode is ViewMode.Widgets)
+            let masked_root_clip = redact && (st.mode is ViewMode.Root || st.mode is ViewMode.Widgets)
             let saved_widgets: Vec<ActiveWidget> = if masked_root_clip { st.live.root_widgets.clone() } else { [] }
             if masked_root_clip {
                 for wi in 0..st.live.root_widgets.len() {
                     let wk = st.live.root_widgets[wi].kind
-                    if wk is WidgetKind.Clipboard || wk is WidgetKind.Schedule || wk is WidgetKind.OpenCode {
+                    if ui_widget_redacts(wk) {
                         st.live.root_widgets[wi].title = REDACTED_CLIP
                         st.live.root_widgets[wi].detail = REDACTED_CLIP
+                        st.live.root_widgets[wi].trail = ""
                         st.live.root_widgets[wi].icon_kind = ICON_SF_SYMBOL
                         st.live.root_widgets[wi].symbol = widget_kind_symbol(wk)
                     }
                 }
             }
+            let saved_toast = if redact && st.overlay.toast.len() > 0 { st.overlay.toast.clone() } else { "" }
+            if saved_toast.len() > 0 { st.overlay.toast = REDACTED_CLIP }
             host_weather_sync(host, mut st, now_ns)
             app_encode_frame(mut st, mut vs, now_ns)
             let snap = build_ui_snapshot(st, vs)
             let ok = host_render_screenshot(host, mut vs.buffers, mut vs.icons, mut vs.text, path)
             if masked_root_clip { st.live.root_widgets = saved_widgets }
+            if saved_toast.len() > 0 { st.overlay.toast = saved_toast }
             st.dirty = true
             if !ok {
                 ctl_err_json("failed to save screenshot: $path")
@@ -485,6 +471,7 @@ priv fn ctl_dispatch_live(
         ControlOp.DevSet => ctl_apply_dev_set(mut st, mut vs, host, req),
         ControlOp.Mode => {
             let mname = json_str(req, "mode")
+            if !st.overrides.opencode_enabled && ViewMode.parse(mname) is .Some(ViewMode.Chat) { return ctl_err_json(OC_DISABLED_TOAST) }
             match ctl_enter_named_mode(mut st, mut vs, host, mname, json_bool(req, "reveal", false), now_ns) {
                 .None => ctl_err_json("unknown mode: $mname")
                 .Some(canonical) => ctl_ok_json("{\"mode\":${jstr(canonical)},\"visible\":${jbool(st.visible)}}")
@@ -500,6 +487,7 @@ priv fn ctl_dispatch_live(
         ControlOp.ActiveTab => ctl_ok_encode(ctl_active_tab_wire(host_read_active_browser_tab(host, st.run_mode()))),
         ControlOp.Search => {
             let q = json_str(req, "query")
+            if !st.redacts_private() { let _ = app_clip_prune_expired(mut st, now_epoch_s()) }
             app_prepare_root_sources(mut st, host, q, now_ns)
             ctl_ok_json(ctl_rows_json(ctl_live_root_rows(st, q, ctl_search_limit(req), false)))
         }
@@ -518,13 +506,26 @@ priv fn ctl_dispatch_live(
             }
             let resolved: Option<(DisplayRow, str)> = if ctl_find_exact_cmd(st.catalog.cmds, q_target) is .Some((cid, by_slug)) {
                 let c = st.catalog.cmds[cid.raw.to_u64()]
+                if !st.overrides.opencode_enabled && cmd_is_opencode(c.action) { return ctl_err_json(OC_DISABLED_TOAST) }
                 let row = row_from_cmd_rc(st.catalog.cmds, cid, OverrideStore.is_pinned(st.overrides, c.slug), RankReceipt {})
                 .Some((row, if by_slug { "" } else { q_target.clone() }))
             } else if audio {
                 return ctl_err_json("Audio device unavailable")
-            } else if OverrideStore.ext_allows(st.overrides, q_target) && ExtRegistry.find_uri(st.catalog.exts, q_target) is .Some(ecmd) {
+            } else if low.starts_with("cmd:") {
+                if deep_link_find_action(low[4..low.len()]) is .Some(act) && !deep_link_action_available(act, st.platform) {
+                    return ctl_err_json("$q_target: ${st.platform.unavailable()}")
+                }
+                return ctl_err_json("unknown command: $q_target")
+            } else if ExtRegistry.find_uri(st.catalog.exts, q_target) is .Some(ecmd) {
+                if !st.overrides.opencode_enabled && ext_cmd_is_opencode(ecmd) { return ctl_err_json(OC_DISABLED_TOAST) }
+                if !OverrideStore.ext_allows(st.overrides, q_target) {
+                    return ctl_err_json("extension command is disabled: $q_target")
+                }
+                if ext_cmd_is_inline(ecmd) { return ctl_err_json("inline search provider cannot be run directly: $q_target") }
                 let row = row_from_ext(ecmd, RowBuildFlags { pinned: OverrideStore.is_pinned(st.overrides, ecmd.uri_key), has_sel: app_script_selection(st).len() > 0 }, RankReceipt {})
                 .Some((row, ""))
+            } else if low.starts_with("ext:") {
+                return ctl_err_json("unknown extension command: $q_target")
             } else {
                 app_prepare_root_sources(mut st, host, q_target, now_ns)
                 let rows = ctl_live_root_rows(st, q_target, 5, true)
@@ -533,7 +534,11 @@ priv fn ctl_dispatch_live(
             let (top, aff_q) = resolved ?? return ctl_err_json("no matching command, app, or quicklink for: $q_target")
             if json_bool(req, "reveal", false) && !st.visible { app_summon(mut st, mut vs, host, now_ns) }
             let snap = top.clone()
+            let prev_toast_gen = st.overlay.feedback.generation
             app_exec_ctl_root_row(mut st, mut vs, host, top, aff_q, now_ns)
+            if snap.uri_key == "cmd:lock_screen" && st.overlay.feedback.generation != prev_toast_gen && st.overlay.feedback.phase is ToastPhase.Failure {
+                return ctl_err_json(st.overlay.toast)
+            }
             ctl_run_reply_json(snap, st.visible)
         }
         ControlOp.OpenUrl => ctl_open_url_reply(mut st, mut vs, host, json_str(req, "url"), now_ns),
@@ -562,7 +567,10 @@ priv fn ctl_dispatch_live(
         ControlOp.SnippetsAdd | ControlOp.SnippetsRemove => {
             let m = ctl_mutate_snippets(st.catalog.snippets.clone(), parsed_op, req, st.home, st.is_live())
             if m.ok {
+                let before_hk = active_snippet_hotkeys(st)
                 st.catalog.snippets = m.next
+                if m.removed_key.len() > 0 { app_remove_snippet_bindings(mut st, host, m.removed_key) }
+                else if !st.overlay.actions.recording() && before_hk != active_snippet_hotkeys(st) { let _ = app_sync_custom_hotkeys(st, host) }
                 app_refresh_catalog_targets(mut st, host, now_ns)
                 app_sync_snippet_expander(st, host)
                 if st.mode is ViewMode.Snippets { app_refilter_snippets(mut st, m.select_id) }
@@ -570,6 +578,7 @@ priv fn ctl_dispatch_live(
             }
             m.reply
         }
+        ControlOp.ClipboardIngest => ctl_clipboard_ingest_live(mut st, req),
         ControlOp.Import => ctl_import_live(mut st, host, req, now_ns),
         ControlOp.ConfigList | ControlOp.ConfigGet | ControlOp.ConfigSet | ControlOp.ConfigReset => {
             ctl_config_dispatch_live(mut st, host, parsed_op, req, now_ns)
@@ -626,19 +635,15 @@ priv fn ctl_offline_search_rows(home: str, req: std.json.Value, platform: Platfo
         now_s,
         tz_offset_s,
         dt_target_tz_offset_s: dt_query_target_offset_s(q, now_s, tz_offset_s),
+        timer_target_tz_offset_s: timer_query_target_offset_s(q, now_s, tz_offset_s),
         cal_end_dst_shift_min: if platform is Platform.MacOS { calendar_query_end_dst_shift_min(q, now_s, tz_offset_s) } else { 0 },
         locale,
         platform,
         limit: ctl_search_limit(req),
         dt_memo: memo,
+        has_calc_history: load_calc_history(home).items.len() > 0,
     }
-    let saved_ov = load_override_store(home)
-    let ov = OverrideStore.new()
-    ov.fallbacks = saved_ov.fallbacks
-    ov.fallbacks_set = saved_ov.fallbacks_set
-    ov.default_currency = saved_ov.default_currency.clone()
-    ov.default_currency_set = saved_ov.default_currency_set
-    locale_apply_default_currency(mut ov, loc_ccy)
+    let ov = ctl_offline_search_overrides(load_override_store(home), loc_ccy)
     build_root_rows_borrowed(
         CatalogIndex.new(), SearchIndex.from_entries([]), builtin_commands_for(platform), [],
         links, snips.items, [], [], [], [], [], rates, UsageStore.new(), ov, q, SearchScope.Root, ctx,
@@ -708,7 +713,9 @@ priv fn ctl_offline_mutate_snippets(home: str, op: ControlOp, req: std.json.Valu
     defer std.sys.Fs.close_quiet(move lock_fd)
     let snips = load_snippet_store(home)
     if snips.read_failed { return ctl_err_json("Could not read snippets") }
-    ctl_mutate_snippets(move snips, op, req, home, true).reply
+    let m = ctl_mutate_snippets(move snips, op, req, home, true)
+    if m.ok && m.removed_key.len() > 0 { ctl_remove_snippet_bindings_offline(home, m.removed_key) }
+    m.reply
 }
 
 /// Offline control fallback when Switchblade.app is not running: config-backed quicklinks/snippets, OpenCode URL/password, active browser tab, and status.
@@ -760,7 +767,7 @@ priv fn ctl_dispatch_offline(home: str, raw_json: str) -> str needs { AppService
         ControlOp.Commands => ctl_ok_json(deep_link_catalog_json(Platform.detect())),
         ControlOp.Inspect | ControlOp.Screenshot | ControlOp.LogsTail | ControlOp.Quit
             | ControlOp.Show | ControlOp.Hide | ControlOp.Pin | ControlOp.Reload | ControlOp.ReloadShaders | ControlOp.DevSet
-            | ControlOp.Mode | ControlOp.Toast | ControlOp.Run | ControlOp.OpenUrl | ControlOp.Unknown => {
+            | ControlOp.Mode | ControlOp.Toast | ControlOp.Run | ControlOp.OpenUrl | ControlOp.ClipboardIngest | ControlOp.Unknown => {
             let app = if std.os.macos() { "Switchblade.app" } else { "Switchblade" }
             ctl_err_json("Switchblade is not running — launch $app or --headless-daemon to run '$op_str'")
         }

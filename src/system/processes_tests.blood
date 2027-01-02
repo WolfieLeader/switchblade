@@ -547,3 +547,86 @@ test "port kill confirm disarms on Esc, query edit, selection change, timeout, h
         }
     }
 }
+
+test "process listening on multiple ports is found and displayed by any of them" {
+    let raw: str = ""
+    raw.push("4200\t10\t64\t39080,39443,39080\tdevsrv\t/usr/local/bin/devsrv\n")
+    raw.push("4300\t5\t32\t80,443\tnginx\t/usr/sbin/nginx\n")
+    raw.push("4400\t2\t16\t3000\tsingle\t/usr/local/bin/single\n")
+    raw.push("4500\t1\t90\t3001,4096\topencode-cli\topencode-cli serve\n")
+    raw.push("4600\t1\t10\t3000,\tbad1\tcmd\n")
+    raw.push("4601\t1\t10\t3000,0\tbad2\tcmd\n")
+    raw.push("4602\t1\t10\t3000,99999\tbad3\tcmd\n")
+    raw.push("4603\t1\t10\t3000,abc\tbad4\tcmd\n")
+    let procs = parse_processes_tsv(raw, 0)
+    assert procs.len() == 4
+    assert procs[0].port == 39080u16 && procs[0].extra_ports.len() == 1 && procs[0].extra_ports[0] == 39443u16
+    assert procs[2].port == 3000u16 && procs[2].extra_ports.len() == 0
+    assert proc_title(procs[2]) == "single  :3000"
+
+    assert proc_test_ids(filter_processes(procs, ":39080")) == "0"
+    assert proc_test_ids(filter_processes(procs, ":39443")) == "0"
+    assert proc_test_ids(filter_processes(procs, ":394")) == "0"
+    assert proc_test_ids(filter_processes(procs, "port 80")) == "1"
+    assert proc_test_ids(filter_processes(procs, ":443")) == "1"
+    assert proc_test_ids(filter_processes(procs, "nginx :443")) == "1"
+    assert proc_test_ids(filter_processes(procs, "kill :39443")) == "0"
+    assert proc_test_ids(filter_processes(procs, ":39999")) == ""
+
+    assert proc_matched_port(procs[0], "") == 39080u16
+    assert proc_matched_port(procs[0], ":39443") == 39443u16
+    assert proc_matched_port(procs[0], ":394") == 39443u16
+    assert proc_matched_port(procs[0], "kill :39443") == 39443u16
+    assert proc_is_protected(procs[3])
+
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.live.procs = procs
+            app_set_query_plain(mut st, ":39443")
+            app_refresh_results(mut st, mut vs, host)
+            assert st.rows.len() == 1
+            assert st.rows[0].proc_pid == 4200 && st.rows[0].proc_port == 39443u16
+            assert st.rows[0].title == "devsrv  :39443"
+            assert st.rows[0].subtitle == "PID 4200 · :39443 · 64 MB"
+        }
+    }
+}
+
+test "kill port queries match the same listeners as port queries in Processes and Root (#1766)" {
+    let procs: Vec<ProcessEntry> = [
+        proc_test_entry(101, "vite", 10, 80, 5173u16, "node vite"),
+        proc_test_entry(5173, "other", 5, 20, 0u16, "other"),
+        proc_test_entry(202, "web", 5, 30, 80u16, "nginx"),
+    ]
+    assert proc_test_ids(filter_processes(procs, "port 5173")) == "0"
+    assert proc_test_ids(filter_processes(procs, "kill port 5173")) == "0"
+    assert proc_test_ids(filter_processes(procs, "KILL PORT 80")) == "2"
+    assert proc_test_ids(filter_processes(procs, "kill :5173")) == "0"
+    // Bare numeric kill query continues to match PID, not listening port.
+    assert proc_test_ids(filter_processes(procs, "kill 5173")) == "1"
+
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.live.procs = procs
+        app_set_query_plain(mut st, "kill port 5173")
+        app_refresh_results(mut st, mut vs, host)
+        assert st.rows.len() > 0 && st.rows[0].kind is DisplayRowKind.Process
+        assert st.rows[0].proc_pid == 101 && st.rows[0].proc_port == 5173u16
+    }
+}
+
+test "filter_processes matches NFC and NFD accented names and commands" {
+    let tsv = "310\t10\t20\t0\tCafe\u{301}\t/usr/bin/cafe\u{301}\n311\t5\t10\t0\tCaf\u{e9}d\t/usr/bin/caf\u{e9}d\n312\t1\t5\t0\tworker\t/opt/Re\u{301}sume\u{301}/run\n"
+    let procs = parse_processes_tsv(tsv, 1)
+    assert procs.len() == 3
+    assert filter_processes(procs, "caf\u{e9}").len() == 2
+    assert filter_processes(procs, "cafe\u{301}").len() == 2
+    assert filter_processes(procs, "kill caf\u{e9}").len() == 2
+    let cmd_hit = filter_processes(procs, "r\u{e9}sum\u{e9}")
+    assert cmd_hit.len() == 1 && procs[cmd_hit[0]].pid == 312
+}

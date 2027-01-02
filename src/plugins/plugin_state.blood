@@ -10,6 +10,15 @@ pub struct PendingPluginConfirm {
     pub prompt: str
 }
 
+/// Deferred WASM plugin hotkey launch awaiting a pre-show frontmost selection capture.
+@derive(Eq)
+pub struct PendingPluginLaunch {
+    /// Expected `ContextAttachment.capture_seq` (0 on Windows, whose wire payload omits the seq column).
+    pub capture_seq: u64
+    pub uri: str
+    pub direct: bool
+}
+
 /// Runtime state for the currently loaded WASM plugin instance and its rendered view.
 pub struct PluginState {
     pub inst: Option<plugin.host.PluginInstance> = .None
@@ -49,11 +58,15 @@ pub struct PluginState {
     pub next_timer_ms: Option<u64> = .None
     pub no_view: bool = false
     pub suspended: bool = false
+    /// Monotonic log sequence already flushed to disk for the active instance.
+    pub logs_flushed: u64 = 0
     /// `(action_id, item_id)` entries indexed by `RowActionKind.PluginAction { index }`.
     pub menu_actions: Vec<(str, str)> = []
     pub last_arg: str = ""
     pub last_query: str = ""
     pub images: PluginImageState = PluginImageState {}
+    /// In-flight hidden-hotkey launch waiting for `host_ai_capture_selection` to settle.
+    pub pending_launch: Option<PendingPluginLaunch> = .None
 }
 
 /// Metadata supplied when launching or spawning a WASM plugin.
@@ -68,6 +81,8 @@ pub struct PluginLaunchMeta {
     pub tint: ExtTint = ExtTint.Accent
     pub no_view: bool = false
     pub arg: str = ""
+    /// Explicit selection snapshot from a pre-launch capture; `.Some("")` forces `InitContext.selection = .None`.
+    pub selection_override: Option<str> = .None
 }
 
 /// Private key-value store file path inside `host_data_dir(home)` (flat, no extra mkdir needed).
@@ -199,6 +214,11 @@ priv fn plugin_explicit_selected(ps: PluginState) -> str {
         .Grid(gv) => gv.selected.clone() ?? ""
         _ => ""
     }
+}
+
+/// True when a plugin-filtered list or grid explicitly requested the currently selected row.
+priv fn plugin_keeps_query_selection(ps: PluginState, selected: u64) -> bool {
+    !plugin_uses_host_filter(ps) && plugin_find_item_index(ps, plugin_explicit_selected(ps)) == .Some(selected)
 }
 
 /// ID of the currently selected list or grid item, or `""` when none.
@@ -452,7 +472,10 @@ priv fn build_plugin_actions(mut ps: PluginState, selected: u64) -> Vec<RowActio
         }
     }
     if ps.slug.len() > 0 || ps.last_trap is .Some || ps.error_msg.len() > 0 {
-        let reload = act_make(RowActionKind.PluginReload, "Reload Plugin", "arrow.clockwise", "⌘R")
+        // While a plugin is running, ⌘R sends Refresh (or triggers its own ⌘R action), not reload.
+        let has_cmd_r = for a in out { if a.shortcut == "⌘R" { break true } } else { false }
+        let reload_sc = if !has_cmd_r && (ps.inst is .None || ps.last_trap is .Some || ps.error_msg.len() > 0) { "⌘R" } else { "" }
+        let reload = act_make(RowActionKind.PluginReload, "Reload Plugin", "arrow.clockwise", reload_sc)
         if out.len() > 0 { reload.divider_before = true }
         out.push(reload)
         out.push(act_make(RowActionKind.PluginResetData, "Reset Plugin Data", "trash", ""))
@@ -690,4 +713,32 @@ priv fn plugin_demo_state() -> PluginState {
     }
     plugin_rebuild_flat(mut ps, "")
     ps
+}
+
+/// Build the `plugin.Env` snapshot shared by plugin views, inline providers, widgets, and hooks.
+priv fn plugin_abi_env(st: LauncherState) -> plugin.Env {
+    let locale = if st.rt.locale_tag.len() > 0 { st.rt.locale_tag.clone() } else { "en-US" }
+    let tz = if st.rt.tz_name.len() > 0 {
+        st.rt.tz_name.clone()
+    } else if st.rt.tz_offset_s == 0 {
+        "UTC"
+    } else {
+        dt_utc_label(st.rt.tz_offset_s)
+    }
+    plugin.Env {
+        platform: plugin_abi_platform(st.platform),
+        theme: plugin_abi_theme(st),
+        locale,
+        tz,
+        reduced_motion: st.panel.reduced_motion,
+    }
+}
+
+/// Map a host HTTP error code from `HttpEvent.meta` onto the `abi = 1` `plugin.ErrorKind`.
+priv fn plugin_http_error(code: str) -> plugin.Error {
+    match code {
+        "timeout" => plugin.Error { kind: .Timeout, detail: "HTTP request timed out" }
+        "tls_error" => plugin.Error { kind: .Tls, detail: "TLS certificate or connection error" }
+        _ => plugin.Error { kind: .Network, detail: "HTTP request failed" }
+    }
 }

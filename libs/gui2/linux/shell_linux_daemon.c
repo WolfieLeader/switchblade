@@ -54,11 +54,17 @@ bool sb_sh_resolve_daemon_sock_path(char *out, size_t out_sz, bool create_dir) {
     return true;
 }
 
-bool sb_sh_send_daemon_cmd(const char *sock_path, const char *cmd) {
+static bool errno_is_busy(int err) {
+    return err == EAGAIN || err == EWOULDBLOCK || err == ETIMEDOUT || err == EINPROGRESS;
+}
+
+SbDaemonCmdStatus sb_sh_send_daemon_cmd_status(const char *sock_path, const char *cmd) {
     struct sockaddr_un addr;
-    if (!sock_path || !sock_path[0] || !cmd || strlen(sock_path) >= sizeof(addr.sun_path)) return false;
+    if (!sock_path || !sock_path[0] || !cmd || strlen(sock_path) >= sizeof(addr.sun_path)) {
+        return SB_DAEMON_CMD_ERROR;
+    }
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return false;
+    if (fd < 0) return SB_DAEMON_CMD_ERROR;
     struct timeval stv = { .tv_sec = 0, .tv_usec = 250000 };
     struct timeval rtv = { .tv_sec = 0, .tv_usec = 500000 };
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
@@ -66,9 +72,15 @@ bool sb_sh_send_daemon_cmd(const char *sock_path, const char *cmd) {
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || !peer_uid_matches(fd)) {
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        int cerr = errno;
         close(fd);
-        return false;
+        if (cerr == ECONNREFUSED || cerr == ENOENT) return SB_DAEMON_CMD_UNREACHABLE;
+        return errno_is_busy(cerr) ? SB_DAEMON_CMD_BUSY : SB_DAEMON_CMD_ERROR;
+    }
+    if (!peer_uid_matches(fd)) {
+        close(fd);
+        return SB_DAEMON_CMD_ERROR;
     }
     size_t len = strlen(cmd);
     size_t off = 0;
@@ -76,29 +88,37 @@ bool sb_sh_send_daemon_cmd(const char *sock_path, const char *cmd) {
         ssize_t w = send(fd, cmd + off, len - off, MSG_NOSIGNAL);
         if (w < 0) {
             if (errno == EINTR) continue;
+            int werr = errno;
             close(fd);
-            return false;
+            return errno_is_busy(werr) ? SB_DAEMON_CMD_BUSY : SB_DAEMON_CMD_ERROR;
         }
         if (w == 0) {
             close(fd);
-            return false;
+            return SB_DAEMON_CMD_ERROR;
         }
         off += (size_t)w;
     }
     char ack[16] = { 0 };
     ssize_t r = 0;
+    int rerr = 0;
     do {
         r = recv(fd, ack, sizeof(ack) - 1u, 0);
-    } while (r < 0 && errno == EINTR);
+        if (r < 0) rerr = errno;
+    } while (r < 0 && rerr == EINTR);
     close(fd);
-    return r >= 2 && strncmp(ack, "ok", 2) == 0;
+    if (r < 0) return errno_is_busy(rerr) ? SB_DAEMON_CMD_BUSY : SB_DAEMON_CMD_ERROR;
+    return (r >= 2 && strncmp(ack, "ok", 2) == 0) ? SB_DAEMON_CMD_OK : SB_DAEMON_CMD_ERROR;
+}
+
+bool sb_sh_send_daemon_cmd(const char *sock_path, const char *cmd) {
+    return sb_sh_send_daemon_cmd_status(sock_path, cmd) == SB_DAEMON_CMD_OK;
 }
 
 static bool cli_arg_takes_value(const char *a) {
     static const char *const kValFlags[] = {
         "--explain", "--root", "--glass", "--hotkey", "--mode", "--headless-mode", "--socket",
         "--dev-session", "--shader-dir",
-        "--headless-render", "--png-main", "--headless-query", "--headless-downs",
+        "--headless-render", "--headless-query", "--headless-downs",
         "--headless-actions-query", "--headless-card", "--headless-timers", "--headless-camera-scan",
         "--widgets", "--fallbacks", "--headless-ticks", "--accent", "--icon",
         "--settings-tab", "--settings-page", "--onboarding-step",
@@ -119,7 +139,7 @@ static bool argv_bypasses_daemon(const char *a) {
         "--socket", "--allow-private", "--demo", "--no-daemon", "--oneshot",
         "--help", "-h", "--version", "-V",
         "--motion-trace", "--explain", "--bench", "--bench-summon", "--bench-json",
-        "--bench-screens", "--bench-screens-json", "--perf", "--sheet", "--png-main",
+        "--bench-screens", "--bench-screens-json",
         "--light", "--dark", "--blood", "--icon", "--accent", "--widgets", "--fallbacks",
         "--settings-tab", "--settings-page", "--onboarding", "--onboarding-step",
         "--reduced-motion", "--lab-gif", "--ocr-worker",
@@ -154,29 +174,39 @@ static void switchblade_linux_early_daemon_client(void) {
     }
     const char *env_ctl = getenv("SWITCHBLADE_CONTROL_SOCK");
     bool want_quit = false, want_show = false, want_hide = false, want_toggle = false;
-    bool want_doctor = false, start_hidden = false;
-    bool bypass = (env_ctl != NULL && env_ctl[0] != '\0');
+    bool want_doctor = false, start_hidden = false, has_subcmd_verb = false;
+    bool bypass = (env_ctl != NULL && env_ctl[0] != '\0') || (i < n);
     for (int a = 1; a < argc; a++) {
         const char *arg = argv[a];
         if (strcmp(arg, "--") == 0) {
             if (a + 1 < argc) bypass = true;
             break;
         }
-        if (strcmp(arg, "--doctor") == 0 || strcmp(arg, "doctor") == 0) want_doctor = true;
-        else if (strcmp(arg, "--quit") == 0 || strcmp(arg, "quit") == 0) want_quit = true;
-        else if (strcmp(arg, "--show") == 0 || strcmp(arg, "show") == 0) want_show = true;
-        else if (strcmp(arg, "--hide") == 0 || strcmp(arg, "hide") == 0) want_hide = true;
-        else if (strcmp(arg, "--toggle") == 0 || strcmp(arg, "toggle") == 0) want_toggle = true;
+        bool takes_val = cli_arg_takes_value(arg);
+        if (strcmp(arg, "--doctor") == 0) want_doctor = true;
+        else if (strcmp(arg, "doctor") == 0) { want_doctor = true; has_subcmd_verb = true; }
+        else if (strcmp(arg, "--quit") == 0) want_quit = true;
+        else if (strcmp(arg, "quit") == 0) { want_quit = true; has_subcmd_verb = true; }
+        else if (strcmp(arg, "--show") == 0) want_show = true;
+        else if (strcmp(arg, "show") == 0) { want_show = true; has_subcmd_verb = true; }
+        else if (strcmp(arg, "--hide") == 0) want_hide = true;
+        else if (strcmp(arg, "hide") == 0) { want_hide = true; has_subcmd_verb = true; }
+        else if (strcmp(arg, "--toggle") == 0) want_toggle = true;
+        else if (strcmp(arg, "toggle") == 0) { want_toggle = true; has_subcmd_verb = true; }
         else if (strcmp(arg, "--hidden") == 0 || strcmp(arg, "--background") == 0) start_hidden = true;
+        else if (strcmp(arg, "--resident") == 0 || strcmp(arg, "--knobs") == 0) { /* launch flag */ }
         else if (argv_bypasses_daemon(arg)) bypass = true;
-        // Hand deep links, subcommands, and aliases to main() instead of sending a bare toggle.
-        // Keep this out of argv_bypasses_daemon() so cold-launching a deep link stays single-instance.
-        else if (arg[0] != '\0' && arg[0] != '-') bypass = true;
-        if (cli_arg_takes_value(arg)) {
+        // Hand unknown flags, empty args, deep links, subcommands, and aliases to main()
+        // instead of sending a daemon command. Keep this out of argv_bypasses_daemon() so
+        // cold-launching a deep link stays single-instance.
+        else if (!takes_val) bypass = true;
+        if (takes_val) {
             if (a + 1 < argc) a++;
             else bypass = true;
         }
     }
+    // Control subcommands and standalone --quit/--hide/--doctor take no extra arguments.
+    if ((has_subcmd_verb || want_quit || want_hide || want_doctor) && argc != 2) bypass = true;
     if (want_doctor && !bypass) {
         gui2_linux_run_doctor();
         _exit(0);
@@ -184,49 +214,115 @@ static void switchblade_linux_early_daemon_client(void) {
     if (bypass) return;
     char sp[256];
     if (!sb_sh_resolve_daemon_sock_path(sp, sizeof(sp), false)) {
-        if (want_quit || want_hide) _exit(0);
+        if ((want_quit || want_hide) && !has_subcmd_verb) _exit(0);
         return;
     }
     if (want_quit) {
-        sb_sh_send_daemon_cmd(sp, "quit\n");
-        _exit(0);
+        if (sb_sh_send_daemon_cmd(sp, "quit\n") || !has_subcmd_verb) _exit(0);
+        return;
     }
     if (want_hide) {
-        sb_sh_send_daemon_cmd(sp, "hide\n");
-        _exit(0);
+        if (sb_sh_send_daemon_cmd(sp, "hide\n") || !has_subcmd_verb) _exit(0);
+        return;
     }
     const char *msg = want_toggle ? "toggle\n" : (start_hidden ? "ping\n" : (want_show ? "show\n" : "toggle\n"));
-    if (sb_sh_send_daemon_cmd(sp, msg)) {
+    SbDaemonCmdStatus st = sb_sh_send_daemon_cmd_status(sp, msg);
+    if (st == SB_DAEMON_CMD_OK || st == SB_DAEMON_CMD_BUSY) {
         _exit(0);
     }
 }
 
 int sb_sh_bind_daemon_socket(const char *sock_path) {
     struct sockaddr_un addr;
-    if (!sock_path || !sock_path[0] || strlen(sock_path) >= sizeof(addr.sun_path)) return -1;
+    if (!sock_path || !sock_path[0] || strlen(sock_path) >= sizeof(addr.sun_path)) {
+        errno = EINVAL;
+        return -1;
+    }
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
     struct stat st;
     if (lstat(sock_path, &st) == 0) {
-        if (!S_ISSOCK(st.st_mode) || st.st_uid != geteuid() || unlink(sock_path) != 0) return -1;
+        if (!S_ISSOCK(st.st_mode)) {
+            errno = EEXIST;
+            return -1;
+        }
+        if (st.st_uid != geteuid()) {
+            errno = EACCES;
+            return -1;
+        }
+        // Probe with a non-blocking connect() so a live (even busy or silent) daemon
+        // is never unlinked; only remove genuinely stale sockets (ECONNREFUSED / ENOENT).
+        int pfd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (pfd < 0) return -1;
+        int cr = connect(pfd, (struct sockaddr *)&addr, sizeof(addr));
+        int cerr = errno;
+        bool same_uid = (cr == 0) && peer_uid_matches(pfd);
+        close(pfd);
+        if (cr == 0) {
+            errno = same_uid ? EADDRINUSE : EACCES;
+            return -1;
+        }
+        if (errno_is_busy(cerr)) {
+            errno = EADDRINUSE;
+            return -1;
+        }
+        if (cerr != ECONNREFUSED && cerr != ENOENT) {
+            errno = cerr;
+            return -1;
+        }
+        if (unlink(sock_path) != 0 && errno != ENOENT) return -1;
     } else if (errno != ENOENT) {
         return -1;
     }
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
     (void)fchmod(fd, 0600);
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        int berr = errno;
         close(fd);
+        errno = berr;
         return -1;
     }
     (void)chmod(sock_path, 0600);
     if (listen(fd, 8) != 0) {
+        int lerr = errno;
         close(fd);
         unlink(sock_path);
+        errno = lerr;
         return -1;
     }
     return fd;
+}
+
+// Returns false when a live daemon already owns the socket and this process should exit
+// instead of spawning a duplicate instance.
+bool sb_sh_claim_daemon_socket(LinuxShell *s) {
+    if (!s) return true;
+    if (!sb_sh_resolve_daemon_sock_path(s->sock_path, sizeof(s->sock_path), true)) {
+        return true;
+    }
+    const char *msg = s->start_hidden ? "ping\n" : "toggle\n";
+    SbDaemonCmdStatus st = sb_sh_send_daemon_cmd_status(s->sock_path, msg);
+    if (st == SB_DAEMON_CMD_OK || st == SB_DAEMON_CMD_BUSY) {
+        s->sock_path[0] = '\0';
+        return false;
+    }
+    int fd = sb_sh_bind_daemon_socket(s->sock_path);
+    if (fd >= 0) {
+        s->daemon_fd = fd;
+        return true;
+    }
+    int berr = errno;
+    if (berr == EADDRINUSE) {
+        if (st == SB_DAEMON_CMD_UNREACHABLE) {
+            (void)sb_sh_send_daemon_cmd_status(s->sock_path, msg);
+        }
+        s->sock_path[0] = '\0';
+        return false;
+    }
+    s->sock_path[0] = '\0';
+    return true;
 }
 
 void sb_sh_parse_argv(LinuxShell *s, int argc, const char *const *argv, const char *env_ctl, bool *want_quit) {

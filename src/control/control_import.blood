@@ -290,6 +290,50 @@ priv fn ctl_import_build_reply(
     ctl_ok_encode(reply)
 }
 
+/// Count-only error when an existing `clipboard.tsv` cannot be fully decoded before import.
+priv fn ctl_import_clip_unreadable_err(skipped_rows: u64) -> str {
+    if skipped_rows == 0 { return "Could not read clipboard history" }
+    let noun = if skipped_rows == 1 { "row" } else { "rows" }
+    "Could not read clipboard history ($skipped_rows unreadable $noun skipped; file left unchanged)"
+}
+
+/// Reassign `next`'s freshly decoded `ClipId`s strictly above every ID already issued in `prev`,
+/// so pending UI targets (such as an open Cmd+K menu) can never alias a different clip after reload.
+priv fn ctl_import_rebase_clip_ids(prev: ClipboardHistory, mut next: ClipboardHistory) {
+    let cursor: u32 = if prev.next_id > 0 { prev.next_id } else { 1 }
+    for e in prev.items {
+        if e.id.raw >= cursor { cursor = e.id.raw + 1 }
+    }
+    for i: u64 in 0..next.items.len() {
+        next.items[i].id = ClipId { raw: cursor }
+        cursor = cursor + 1
+    }
+    next.next_id = cursor
+}
+
+/// Carry `prev`'s session-local Paste Deck queue onto a freshly decoded `next` history in FIFO
+/// order, matching entries by content because `decode_tsv` assigns fresh `ClipId`s and dropping
+/// any queued clip that the import evicted.
+priv fn ctl_import_carry_paste_stack(prev: ClipboardHistory, mut next: ClipboardHistory) {
+    next.stack_revision = prev.stack_revision
+    if prev.paste_stack.len() == 0 { return () }
+    let remapped: Vec<ClipId> = Vec.with_capacity(prev.paste_stack.len())
+    for sid in prev.paste_stack {
+        let pi = clip_find_id(prev.items, sid) ?? continue
+        let old = prev.items[pi]
+        for i: u64 in 0..next.items.len() {
+            let cand = next.items[i]
+            if cand.kind == old.kind && cand.text == old.text && cand.image_path == old.image_path
+                && !remapped.contains(cand.id) {
+                remapped.push(cand.id)
+                break ()
+            }
+        }
+    }
+    if remapped != prev.paste_stack { next.stack_revision += 1 }
+    next.paste_stack = remapped
+}
+
 priv fn ctl_import_apply_disk(
     home: str,
     loaded: CtlImportLoaded,
@@ -298,7 +342,7 @@ priv fn ctl_import_apply_disk(
     missing_snippets_seed: str,
     clip_policy: OverrideStore,
     now_s: i64,
-) -> (u64, Option<ClipboardHistory>, str) needs { Store, std.sys.Fs } {
+) -> (u64, Option<ClipboardHistory>, str) needs { Store, KeyStore, crypto.Crypto, std.sys.Fs } {
     let link_expected: Option<str> = .None
     let link_plan = ImportPlan {}
     if link_items.len() > 0 {
@@ -321,15 +365,23 @@ priv fn ctl_import_apply_disk(
         let before = snip_expected.clone() ?? missing_snippets_seed.clone()
         snip_plan = import_plan(snip_items, true, before)
     }
-    let clip_expected: Option<str> = .None
+    let clip_expected: Option<Vec<u8>> = .None
+    let clip_need_enc = false
+    let clip_key: Vec<u8> = []
     let clip_plan = ClipImportPlan.empty()
     if loaded.batch.clips.len() > 0 {
-        clip_expected = match host_read_data(home, "clipboard.tsv") {
-            ConfigRead.Text { text } => .Some(text)
-            ConfigRead.Missing => .None
-            ConfigRead.Failed => return (0, .None, ctl_err_json("Could not read clipboard history"))
+        let (raw_opt, base_tsv, need_enc, k) = match clip_read_for_import(home, clip_policy.clip_encrypt, []) {
+            .Ok(v) => v
+            .Err(msg) => return (0, .None, ctl_err_json(msg))
         }
-        let base = ClipboardHistory.decode_tsv(clip_expected.clone() ?? "")
+        clip_expected = raw_opt
+        clip_need_enc = need_enc
+        clip_key = k
+        let base = ClipboardHistory.decode_tsv(base_tsv)
+        if !clip_sweep_allowed(base) {
+            std.crypto.Wipe.wipe_in_place(mut clip_key)
+            return (0, .None, ctl_err_json(ctl_import_clip_unreadable_err(base.skipped_rows)))
+        }
         base.retention = clip_policy.clip_retention
         base.max_items = clip_policy.clip_max_items
         base.max_bytes = clip_policy.clip_max_bytes
@@ -339,9 +391,11 @@ priv fn ctl_import_apply_disk(
     let saved_clip: Option<ClipboardHistory> = .None
     if !loaded.dry_run {
         if link_plan.ready > 0 && !save_config_if_unchanged(home, "quicklinks.tsv", link_expected, link_plan.after) {
+            std.crypto.Wipe.wipe_in_place(mut clip_key)
             return (0, .None, ctl_err_json("failed to persist quicklinks (file changed or unreadable)"))
         }
         if snip_plan.ready > 0 && !save_config_if_unchanged(home, "snippets.tsv", snip_expected, snip_plan.after) {
+            std.crypto.Wipe.wipe_in_place(mut clip_key)
             if link_plan.ready > 0 {
                 let prev_links = link_expected ?? ""
                 let _ = save_config_if_unchanged(home, "quicklinks.tsv", .Some(link_plan.after.clone()), prev_links)
@@ -350,7 +404,8 @@ priv fn ctl_import_apply_disk(
         }
         if clip_plan.ready > 0 {
             let after_tsv = ClipboardHistory.encode_tsv(clip_plan.after)
-            if !save_data_if_unchanged(home, "clipboard.tsv", clip_expected, after_tsv) {
+            if !clip_save_for_import_if_unchanged(home, clip_expected, after_tsv, clip_need_enc, clip_key.view_of()) {
+                std.crypto.Wipe.wipe_in_place(mut clip_key)
                 if snip_plan.ready > 0 {
                     let prev_snips = snip_expected ?? ""
                     let _ = save_config_if_unchanged(home, "snippets.tsv", .Some(snip_plan.after.clone()), prev_snips)
@@ -361,9 +416,12 @@ priv fn ctl_import_apply_disk(
                 }
                 return (0, .None, ctl_err_json("failed to persist clipboard history (file changed or unreadable)"))
             }
-            saved_clip = .Some(clip_plan.after.clone())
+            let out_h = clip_plan.after.clone()
+            out_h.encrypted_on_disk = clip_need_enc
+            saved_clip = .Some(out_h)
         }
     }
+    std.crypto.Wipe.wipe_in_place(mut clip_key)
     let cfg_total = snip_plan.ready + link_plan.ready
     (cfg_total, saved_clip, ctl_import_build_reply(loaded, snip_plan, link_plan, clip_plan))
 }
@@ -376,7 +434,7 @@ priv fn ctl_import_offline_with_clip_lock(
     seed: str,
     clip_policy: OverrideStore,
     now_s: i64,
-) -> str needs { Store, std.sys.Fs } {
+) -> str needs { Store, KeyStore, crypto.Crypto, std.sys.Fs } {
     if loaded.batch.clips.len() == 0 {
         return ctl_import_apply_disk(home, loaded, snip_items, link_items, seed, clip_policy, now_s).2
     }
@@ -395,7 +453,7 @@ priv fn ctl_import_offline_with_snip_lock(
     seed: str,
     clip_policy: OverrideStore,
     now_s: i64,
-) -> str needs { Store, std.sys.Fs } {
+) -> str needs { Store, KeyStore, crypto.Crypto, std.sys.Fs } {
     if snip_items.len() == 0 {
         return ctl_import_offline_with_clip_lock(home, loaded, snip_items, link_items, seed, clip_policy, now_s)
     }
@@ -408,7 +466,7 @@ priv fn ctl_import_offline_with_snip_lock(
 
 /// Offline `ctl import` handler: acquires advisory locks in canonical order (`quicklinks.tsv`,
 /// `snippets.tsv`, then `clipboard.tsv`) before reading and atomically saving.
-priv fn ctl_import_offline(home: str, req: std.json.Value) -> str needs { Store, std.sys.Fs, std.sys.Clock } {
+priv fn ctl_import_offline(home: str, req: std.json.Value) -> str needs { Store, KeyStore, crypto.Crypto, std.sys.Fs, std.sys.Clock } {
     let loaded = match ctl_import_load(req) {
         .Ok(v) => v
         .Err(msg) => return ctl_err_json(msg)
@@ -472,9 +530,12 @@ priv fn ctl_import_live(
             if saved_clip is .Some(next_clip) {
                 let was_rec = st.clipboard.recording
                 next_clip.recording = was_rec
+                ctl_import_rebase_clip_ids(st.clipboard, mut next_clip)
+                ctl_import_carry_paste_stack(st.clipboard, mut next_clip)
                 st.clipboard = next_clip
                 app_unlink_evicted_clip_files(mut st)
                 paste_deck_sync_total(mut st.overlay.paste_deck, st.clipboard.paste_stack.len())
+                app_clip_queue_pending_ocr(st, host)
                 if st.mode is ViewMode.Clipboard {
                     app_refresh_clip_keep_local(mut st, Option<ClipId>.None, now_s)
                 }
@@ -494,6 +555,9 @@ priv fn ctl_import_live(
         ImportPlan {}
     }
     let clip_plan = if loaded.batch.clips.len() > 0 {
+        if !clip_sweep_allowed(st.clipboard) {
+            return ctl_err_json(ctl_import_clip_unreadable_err(st.clipboard.skipped_rows))
+        }
         let base = st.clipboard.clone()
         base.retention = st.overrides.clip_retention
         base.max_items = st.overrides.clip_max_items

@@ -9,6 +9,10 @@ if [ ! -x "$BLOOD" ]; then
   exit 1
 fi
 ensure_std_store
+if [ "$(uname -s)" = "Darwin" ]; then
+  export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"
+  bash "$ROOT/scripts/build-translate-mac.sh"
+fi
 DB="${BLOOD_DB:-$ROOT/.blood/store}"
 
 START_MS="$(($(date +%s) * 1000))"
@@ -28,7 +32,7 @@ log_run() {
 }
 trap 'rc=$?; log_run "$rc"' EXIT
 if [ "$#" -gt 0 ]; then
-  "$BLOOD" --db "$DB" --format=tty test "$@"
+  run_blood --db "$DB" --format=tty test "$@"
 else
   # Every test file the workspace owns: the app's and the shared ui toolkit's.
   TESTS=()
@@ -36,5 +40,5 @@ else
     TESTS+=("$f")
   done < <(find src -name '*_tests.blood' -type f | sort)
   TESTS+=(libs/ui{,_*}/*_tests.blood libs/plugin{,-*}/*_tests.blood)
-  "$BLOOD" --db "$DB" --format=tty test "${TESTS[@]}"
+  run_blood --db "$DB" --format=tty test "${TESTS[@]}"
 fi

@@ -447,3 +447,135 @@ test "migration_parse keeps a repeated Quicklink argument shared across subdomai
     assert items[3].value == "https://{query}.example.org/{query}/docs" && items[3].warning == ""
     assert items[4].value == "https://{query}.example.org/{query}/docs" && items[4].warning.contains("unsupported placeholder option")
 }
+
+test "migration_parse rewrites Alfred clipboard.trim, flags other dot modifiers, and keeps code braces" {
+    let dl: str = mig_t_dollar()
+    let trim_item = migration_parse("{\"alfredsnippet\":{\"name\":\"Quote trimmed\",\"keyword\":\";quote\",\"snippet\":\"> {clipboard.trim}\",\"uid\":\"A1\"}}")
+    assert trim_item.len() == 1
+    assert trim_item[0].value == "> {clipboard | trim}" && trim_item[0].warning == ""
+    let ctx = SnippetExpandContext { now_s: 0, tz_offset_s: 0, clipboard: "  hello world\n" }
+    assert snippet_expand(trim_item[0].value, ctx) == "> hello world"
+
+    let bad = [
+        "{clipboard.uppercase}",
+        "{clipboard.trim.stripdiacritics}",
+        "{date.uppercase}",
+        "{query.trim}",
+    ]
+    for tok in bad {
+        let got = migration_parse("{\"alfredsnippet\":{\"name\":\"Mod\",\"keyword\":\";m\",\"snippet\":\"> $tok\",\"uid\":\"A2\"}}")
+        assert got.len() == 1 && mig_t_warn_has(got[0], "unsupported placeholder $tok")
+        let plan = import_plan(got, true, "")
+        assert plan.ready == 0 && plan.skipped == 1
+    }
+
+    let code = migration_parse(mig_t_snip_json("Code", "return {foo.bar} and {user.name} and ${dl}{clipboard.trim}"))
+    assert code.len() == 1 && code[0].warning == ""
+    assert code[0].value == "return {foo.bar} and {user.name} and ${dl}{clipboard.trim}"
+}
+
+test "migration_parse keeps multiple unnamed Raycast Quicklink arguments separate" {
+    let one = migration_parse(mig_t_link_json("One", "https://example.com/?q={argument}"))
+    assert one.len() == 1 && one[0].value == "https://example.com/?q={query}" && one[0].warning == ""
+
+    let two = migration_parse(mig_t_link_json("Translate", "https://translate.example.com/?sl={argument}&tl={argument}"))
+    assert two.len() == 1 && two[0].warning == ""
+    assert two[0].value == "https://translate.example.com/?sl={argument name=\"Argument 1\"}&tl={argument name=\"Argument 2\"}"
+    let spec = tpl_collect_fields(two[0].value)
+    assert spec.fields.len() == 2 && !spec.overflow
+    let plan2 = import_plan(two, false, "")
+    assert plan2.ready == 1 && plan2.skipped == 0
+
+    let collide = migration_parse(mig_t_link_json("Collide", "https://example.com/?a={argument}&b={argument}&c={argument name=\"Argument 1\"}"))
+    assert collide.len() == 1 && collide[0].warning == ""
+    assert collide[0].value == "https://example.com/?a={argument name=\"Argument 2\"}&b={argument name=\"Argument 3\"}&c={argument name=\"Argument 1\"}"
+    assert tpl_collect_fields(collide[0].value).fields.len() == 3
+
+    let four = migration_parse(mig_t_link_json("Four", "https://example.com/?a={argument}&b={argument}&c={argument}&d={argument}"))
+    assert four.len() == 1 && four[0].warning == ""
+    let plan4 = import_plan(four, false, "")
+    assert plan4.ready == 0 && plan4.skipped == 1 && plan4.review.contains("More than three input fields")
+
+    let host_and_path = migration_parse(mig_t_link_json("HostPath", "https://{argument}.example.com/?q={argument}"))
+    assert host_and_path.len() == 1 && host_and_path[0].warning == ""
+    assert host_and_path[0].value == "https://{query}.example.com/?q={argument name=\"Argument 1\"}"
+
+    let two_host = migration_parse(mig_t_link_json("TwoHost", "https://{argument}.{argument}.example.com/"))
+    assert two_host.len() == 1 && mig_t_warn_has(two_host[0], "multiple distinct arguments")
+}
+
+test "migration_parse keeps an unnamed argument separate from an argument named query (#2153)" {
+    let q_host = migration_parse(mig_t_link_json("QueryHost", "https://{argument name=\"query\"}.example.test/{argument}/items"))
+    assert q_host.len() == 1 && q_host[0].warning == ""
+    assert q_host[0].value == "https://{query}.example.test/{argument name=\"Argument 1\"}/items"
+    let plan = import_plan(q_host, false, "")
+    assert plan.ready == 1 && plan.skipped == 0
+
+    let org_host = migration_parse(mig_t_link_json("OrgHost", "https://{argument name=\"org\"}.example.test/{argument}/items"))
+    assert org_host.len() == 1 && org_host[0].warning == ""
+    assert org_host[0].value == "https://{query}.example.test/{argument name=\"Argument 1\"}/items"
+
+    let same_q = migration_parse(mig_t_link_json("SameQuery", "https://{argument name=\"query\"}.example.test/{argument name=\"query\"}/items"))
+    assert same_q.len() == 1 && same_q[0].warning == ""
+    assert same_q[0].value == "https://{query}.example.test/{query}/items"
+
+    let named_path = migration_parse(mig_t_link_json("NamedPath", "https://{argument name=\"query\"}.example.test/{argument name=\"part\"}/items"))
+    assert named_path.len() == 1 && named_path[0].warning == ""
+    assert named_path[0].value == "https://{query}.example.test/{argument name=\"part\"}/items"
+
+    let anon_host_q_path = migration_parse(mig_t_link_json("AnonHostQueryPath", "https://{argument}.example.test/{argument name=\"query\"}/items"))
+    assert anon_host_q_path.len() == 1 && anon_host_q_path[0].warning == ""
+    assert anon_host_q_path[0].value == "https://{query}.example.test/{argument name=\"query\"}/items"
+
+    let both_host_a = migration_parse(mig_t_link_json("BothHostA", "https://{argument name=\"query\"}.{argument}.example.test/"))
+    assert both_host_a.len() == 1 && mig_t_warn_has(both_host_a[0], "multiple distinct arguments")
+
+    let both_host_b = migration_parse(mig_t_link_json("BothHostB", "https://{argument}.{argument name=\"query\"}.example.test/"))
+    assert both_host_b.len() == 1 && mig_t_warn_has(both_host_b[0], "multiple distinct arguments")
+
+    let warn_host = migration_parse(mig_t_link_json("WarnHost", "https://{argument name=\"query\" | raw}.{argument}.example.test/"))
+    assert warn_host.len() == 1 && mig_t_warn_has(warn_host[0], "unsupported placeholder option") && mig_t_warn_has(warn_host[0], "multiple distinct arguments")
+}
+
+test "migration_parse and import_decode_text accept AlfredSnippet and reject malformed entries (#1917)" {
+    let single = "{\"AlfredSnippet\":{\"name\":\"Shrug\",\"keyword\":\";shrug\",\"snippet\":\"ok\",\"uid\":\"U1\",\"dontautoexpand\":false}}"
+    let items = migration_parse(single)
+    assert items.len() == 1 && items[0].kind == MigrationKind.Snippet
+    assert items[0].name == "Shrug" && items[0].keyword == ";shrug" && items[0].value == "ok"
+
+    let (fmt_json, b_json) = import_decode_text(single, "shrug.json", ImportFormat.Auto)
+    assert fmt_json == ImportFormat.Alfred && b_json.items.len() == 1 && b_json.rejected == 0
+    let (fmt_bare, b_bare) = import_decode_text(single, "", ImportFormat.Auto)
+    assert fmt_bare == ImportFormat.Alfred && b_bare.items.len() == 1 && b_bare.rejected == 0
+    assert import_items(single).items.len() == 1
+
+    let mixed_arr = "[{\"AlfredSnippet\":{\"name\":\"A\",\"snippet\":\"one\",\"keyword\":\";a\"}},{\"alfredsnippet\":{\"name\":\"B\",\"snippet\":\"two\",\"dontautoexpand\":true,\"keyword\":\";b\"}}]"
+    let (fmt_arr, b_arr) = import_decode_text(mixed_arr, "pack.json", ImportFormat.Auto)
+    assert fmt_arr == ImportFormat.Alfred && b_arr.items.len() == 2 && b_arr.rejected == 0
+    assert b_arr.items[0].name == "A" && b_arr.items[0].keyword == ";a" && b_arr.items[0].value == "one"
+    assert b_arr.items[1].name == "B" && b_arr.items[1].keyword == "" && b_arr.items[1].value == "two"
+
+    let mixed_lines = "ALFRED\n{\"AlfredSnippet\":{\"name\":\"A\",\"snippet\":\"one\"}}\n{\"alfredsnippet\":{\"name\":\"B\",\"snippet\":\"two\"}}\n"
+    let bl = import_items(mixed_lines)
+    assert bl.items.len() == 2 && bl.rejected == 0 && bl.items[0].value == "one" && bl.items[1].value == "two"
+
+    // Duplicate outer keys follow last-key-wins.
+    let dup1 = migration_parse("{\"alfredsnippet\":{\"name\":\"Old\",\"snippet\":\"old\"},\"AlfredSnippet\":{\"name\":\"New\",\"snippet\":\"new\"}}")
+    assert dup1.len() == 1 && dup1[0].name == "New" && dup1[0].value == "new"
+    let dup2 = migration_parse("{\"AlfredSnippet\":{\"name\":\"Old\",\"snippet\":\"old\"},\"alfredsnippet\":{\"name\":\"New\",\"snippet\":\"new\"}}")
+    assert dup2.len() == 1 && dup2[0].name == "New" && dup2[0].value == "new"
+
+    for bad in [
+        "{\"AlfredSnippet\":\"nope\"}",
+        "{\"AlfredSnippet\":null}",
+        "{\"AlfredSnippet\":{\"name\":\"A\"}}",
+        "{\"AlfredSnippet\":{\"name\":\"A\",\"snippet\":123}}",
+        "{\"AlfredSnippet\":{\"name\":\"A\",\"snippet\":\"ok\",\"keyword\":42}}",
+        "{\"AlfredSnippet\":{\"name\":\"A\",\"snippet\":\"ok\",\"uid\":99}}",
+        "{\"AlfredSnippet\":{\"name\":\"A\",\"snippet\":\"ok\",\"dontautoexpand\":\"yes\"}}",
+        "{\"alfredsnippet\":{\"name\":\"A\",\"snippet\":\"ok\"},\"AlfredSnippet\":null}",
+        "{\"quicklinks\":[{\"AlfredSnippet\":{\"name\":\"S\",\"snippet\":\"hi\"}}]}",
+    ] {
+        assert migration_parse(bad).len() == 0
+    }
+}

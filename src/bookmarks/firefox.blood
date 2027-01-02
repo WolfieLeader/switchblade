@@ -325,10 +325,10 @@ priv fn firefox_parse_bookmarks_tsv(raw: str, mut out: Vec<BookmarkEntry>, mut s
         let raw_title = bookmark_clean_text(cols[0], FIREFOX_MAX_TITLE_BYTES)
         let title = if raw_title.len() > 0 { raw_title } else { bookmark_host_display(url) }
         let folder = if cols.len() >= 3 { bookmark_clean_text(cols[2], FIREFOX_MAX_FOLDER_BYTES) } else { "" }
-        let title_lower = std.text.lower(title)
+        let title_lower = idx_lower(title)
         let url_lower = std.text.ascii_lower_str(url)
-        let folder_lower = if folder.len() > 0 { std.text.lower(folder) } else { "" }
-        let ws_mask = compute_word_starts(title)
+        let folder_lower = if folder.len() > 0 { idx_lower(folder) } else { "" }
+        let ws_mask = if title.len() == title_lower.len() { compute_word_starts(title) } else { compute_word_starts(title_lower) }
         seen.insert(url.clone(), true)
         out.push(BookmarkEntry { title, title_lower, url, url_lower, folder, folder_lower, ws_mask })
     }
@@ -385,11 +385,14 @@ priv fn bookmarks_refresh_from_roots(mut bs: BookmarksState, roots: Vec<str>, is
     let next: Vec<BookmarkEntry> = []
     let seen: Map<str, bool> = Map.new()
     let any_ok = false
+    let any_failed = false
     for db_path in dbs {
         if next.len() >= FIREFOX_MAX_BOOKMARKS { break () }
         let raw = Tabs.read_firefox_bookmarks(db_path)
         if firefox_parse_bookmarks_tsv(raw, mut next, mut seen) {
             any_ok = true
+        } else {
+            any_failed = true
         }
     }
     if !any_ok {
@@ -397,6 +400,16 @@ priv fn bookmarks_refresh_from_roots(mut bs: BookmarksState, roots: Vec<str>, is
         if bs.items.len() == 0 {
             bs.sig = sig
             bs.checked = true
+        }
+        return false
+    }
+    if any_failed {
+        // Keep previously loaded bookmarks and leave `sig` uncommitted so a failed profile is
+        // retried on the next refresh even when file sizes and mtimes do not change.
+        if bs.items.len() == 0 && next.len() > 0 {
+            bs.items = next
+            bs.checked = true
+            return true
         }
         return false
     }
@@ -485,7 +498,7 @@ priv fn inject_root_bookmark_hits(
 ) {
     if bs.items.len() == 0 || limit == 0 { return () }
     let trimmed = std.text.trim(query)
-    if trimmed.len() < 2 { return () }
+    if trimmed.char_count() < 2 { return () }
     let terms = split_query_terms(trimmed)
     if terms.len() == 0 { return () }
     let q_low = std.text.lower(trimmed)

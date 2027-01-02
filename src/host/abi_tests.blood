@@ -193,9 +193,9 @@ priv fn abi_seam_files() -> Vec<str> {
     [
         "host_surface.blood", "ui_helpers.blood",
         "http_service.blood", "clipboard_service.blood", "apps_service.blood",
-        "windows_service.blood", "store_service.blood", "notify_service.blood",
+        "windows_service.blood", "store_service.blood", "key_store_service.blood", "notify_service.blood",
         "shell_service.blood", "input_service.blood", "calendar_service.blood",
-        "contacts_service.blood", "tabs_service.blood", "devices_service.blood",
+        "contacts_service.blood", "location_service.blood", "tabs_service.blood", "devices_service.blood",
         "system_service.blood", "lookup_service.blood", "extensions_service.blood",
         "updater_service.blood", "panel_service.blood", "control_service.blood",
     ]
@@ -208,7 +208,7 @@ priv fn abi_read_host_mac(prefix: str, include_headers: bool) -> str needs { std
     let entries = std.sys.Fs.list("libs/switchblade_host/mac")?
     for e in entries {
         if e.name.starts_with("host_sec_") { continue }
-        let ok_ext = e.name.ends_with(".m") || (include_headers && e.name.ends_with(".h"))
+        let ok_ext = e.name.ends_with(".m") || e.name.ends_with(".c") || (include_headers && e.name.ends_with(".h"))
         if ok_ext && e.name.starts_with(prefix) {
             parts.push(std.sys.Fs.read_text("libs/switchblade_host/mac/${e.name}")?)
         }
@@ -256,15 +256,14 @@ test "switchblade_abi.h mirrors every Menu, Tick and thread kind the host names"
             AbiCode { name: "SWITCHBLADE_EV_BLUR", code: 12 },
             AbiCode { name: "SWITCHBLADE_EV_FOCUS", code: 13 },
             AbiCode { name: "SWITCHBLADE_EV_MODS", code: 14 },
-            AbiCode { name: "SWITCHBLADE_MENU_GLASS_CHANGED", code: MENU_GLASS_CHANGED },
-            AbiCode { name: "SWITCHBLADE_MENU_GLASS_SAVE", code: MENU_GLASS_SAVE },
-            AbiCode { name: "SWITCHBLADE_MENU_GLASS_COPY", code: MENU_GLASS_COPY },
-            AbiCode { name: "SWITCHBLADE_MENU_GLASS_PRESET", code: MENU_GLASS_PRESET },
             AbiCode { name: "SWITCHBLADE_MENU_KNOBS_CLOSED", code: MENU_KNOBS_CLOSED },
             AbiCode { name: "SWITCHBLADE_MENU_STATUS_OPEN", code: MENU_STATUS_OPEN },
             AbiCode { name: "SWITCHBLADE_MENU_STATUS_SETTINGS", code: MENU_STATUS_SETTINGS },
             AbiCode { name: "SWITCHBLADE_MENU_TOGGLE_MENUBAR", code: MENU_TOGGLE_MENUBAR },
             AbiCode { name: "SWITCHBLADE_MENU_STATUS_JOIN_MEETING", code: MENU_STATUS_JOIN_MEETING },
+            AbiCode { name: "SWITCHBLADE_MENU_STATUS_KEEP_AWAKE_OFF", code: MENU_STATUS_KEEP_AWAKE_OFF },
+            AbiCode { name: "SWITCHBLADE_MENU_STATUS_OPEN_SCHEDULE", code: MENU_STATUS_OPEN_SCHEDULE },
+            AbiCode { name: "SWITCHBLADE_MENU_STATUS_DISMISS_MEETING", code: MENU_STATUS_DISMISS_MEETING },
             AbiCode { name: "SWITCHBLADE_MENU_COLOR_PICKED", code: MENU_COLOR_PICKED },
             AbiCode { name: "SWITCHBLADE_MENU_COLOR_CANCELLED", code: MENU_COLOR_CANCELLED },
             AbiCode { name: "SWITCHBLADE_MENU_SCHEDULE_READY", code: MENU_SCHEDULE_READY },
@@ -296,10 +295,12 @@ test "switchblade_abi.h mirrors every Menu, Tick and thread kind the host names"
             AbiCode { name: "SWITCHBLADE_MENU_HTTP_READY", code: MENU_HTTP_READY },
             AbiCode { name: "SWITCHBLADE_MENU_FILES_DROPPED", code: MENU_FILES_DROPPED },
             AbiCode { name: "SWITCHBLADE_MENU_SCREEN_CAPTURE_READY", code: MENU_SCREEN_CAPTURE_READY },
+            AbiCode { name: "SWITCHBLADE_MENU_TRANSLATE_READY", code: MENU_TRANSLATE_READY },
             AbiCode { name: "SWITCHBLADE_MENU_CONTACTS_READY", code: MENU_CONTACTS_READY },
             AbiCode { name: "SWITCHBLADE_MENU_APPEARANCE_CHANGED", code: MENU_APPEARANCE_CHANGED },
             AbiCode { name: "SWITCHBLADE_MENU_AUDIO_READY", code: MENU_AUDIO_READY },
             AbiCode { name: "SWITCHBLADE_MENU_HOTKEY_STATUS", code: MENU_HOTKEY_STATUS },
+            AbiCode { name: "SWITCHBLADE_MENU_EJECT_FAILED", code: MENU_EJECT_FAILED },
             AbiCode { name: "SWITCHBLADE_MENU_STORAGE_READY", code: MENU_STORAGE_READY },
             AbiCode { name: "SWITCHBLADE_MENU_PASTE_DISPATCHED", code: MENU_PASTE_DISPATCHED },
             AbiCode { name: "SWITCHBLADE_MENU_PASTE_PARTIAL", code: MENU_PASTE_PARTIAL },
@@ -315,6 +316,7 @@ test "switchblade_abi.h mirrors every Menu, Tick and thread kind the host names"
             AbiCode { name: "SWITCHBLADE_THUMB_CARD", code: switchblade_host.THUMB_CARD.to_i32() },
             AbiCode { name: "SWITCHBLADE_THUMB_PREVIEW", code: switchblade_host.THUMB_PREVIEW.to_i32() },
             AbiCode { name: "SWITCHBLADE_THUMB_CONTACT", code: switchblade_host.THUMB_CONTACT.to_i32() },
+            AbiCode { name: "SWITCHBLADE_THUMB_PEEK", code: switchblade_host.THUMB_PEEK.to_i32() },
             AbiCode { name: "SWITCHBLADE_APP_OP_QUIT", code: switchblade_host.APP_OP_QUIT.to_i32() },
             AbiCode { name: "SWITCHBLADE_APP_OP_FORCE_QUIT", code: switchblade_host.APP_OP_FORCE_QUIT.to_i32() },
             AbiCode { name: "SWITCHBLADE_APP_OP_RESTART", code: switchblade_host.APP_OP_RESTART.to_i32() },
@@ -333,8 +335,7 @@ test "switchblade_abi.h mirrors every Menu, Tick and thread kind the host names"
             AbiCode { name: "SWITCHBLADE_SYS_OP_DISMISS_NOTIFICATIONS", code: switchblade_host.SYS_OP_DISMISS_NOTIFICATIONS.to_i32() },
             AbiCode { name: "SWITCHBLADE_SYS_OP_LOGIN_ITEM_STATUS", code: switchblade_host.SYS_OP_LOGIN_ITEM_STATUS.to_i32() },
             AbiCode { name: "SWITCHBLADE_SYS_OP_LOGIN_ITEM_ENABLE", code: switchblade_host.SYS_OP_LOGIN_ITEM_ENABLE.to_i32() },
-            AbiCode { name: "SWITCHBLADE_SYS_OP_LOGIN_ITEM_DISABLE", code: switchblade_host.SYS_OP_LOGIN_ITEM_DISABLE.to_i32() },
-            AbiCode { name: "SWITCHBLADE_SYS_OP_HUD_TOGGLE", code: switchblade_host.SYS_OP_HUD_TOGGLE.to_i32() },
+            AbiCode { name: "SWITCHBLADE_SYS_OP_LOGIN_ITEM_DISABLE", code: switchblade_host.SYS_OP_LOGIN_ITEM_DISABLE.to_i32() }, AbiCode { name: "SWITCHBLADE_SYS_OP_HUD_TOGGLE", code: switchblade_host.SYS_OP_HUD_TOGGLE.to_i32() },
             AbiCode { name: "SWITCHBLADE_WIN_OP_FOCUS", code: switchblade_host.WIN_OP_FOCUS.to_i32() },
             AbiCode { name: "SWITCHBLADE_WIN_OP_CLOSE", code: switchblade_host.WIN_OP_CLOSE.to_i32() },
             AbiCode { name: "SWITCHBLADE_WIN_OP_MINIMIZE", code: switchblade_host.WIN_OP_MINIMIZE.to_i32() },
@@ -342,8 +343,9 @@ test "switchblade_abi.h mirrors every Menu, Tick and thread kind the host names"
             AbiCode { name: "SWITCHBLADE_BT_OP_CONNECT", code: switchblade_host.BT_OP_CONNECT.to_i32() },
             AbiCode { name: "SWITCHBLADE_BT_OP_DISCONNECT", code: switchblade_host.BT_OP_DISCONNECT.to_i32() },
         ]
-        for code in hyperkey_abi_codes() { codes.push(code.clone()) }
-        for code in http_abi_codes() { codes.push(code.clone()) }
+        for list in [cmd_tab_abi_codes(), hyperkey_abi_codes(), http_abi_codes(), secret_abi_codes(), glass_abi_codes(), floating_timer_abi_codes(), lock_screen_abi_codes(), location_abi_codes()] {
+            for code in list { codes.push(code.clone()) }
+        }
         assert std.text.count(abi, "\n#define SWITCHBLADE_") == codes.len()
         let internal_hdr: str = std.sys.Fs.read_text("libs/switchblade_host/mac/switchblade_internal.h")?
         assert !internal_hdr.contains("GUI2_MENU_")
@@ -358,7 +360,7 @@ test "switchblade_abi.h declares every switchblade_mac symbol the DesktopHost se
         let abi: str = std.sys.Fs.read_text("libs/switchblade_host/mac/switchblade_abi.h")?
         let host: str = std.sys.Fs.read_text("libs/switchblade_host/host.blood")?
         let ops: Vec<AbiSignature> = abi_blood_signatures(host)
-        assert ops.len() == 184
+        assert ops.len() == 201
         for op in ops { assert abi.contains(" ${op.symbol}(") }
     }
 }
@@ -374,7 +376,7 @@ test "every switchblade_mac op agrees with its C prototype on arity and return k
         let desktop_m: str = abi_read_host_mac("desktop", true)?
         let c_ops: Vec<AbiSignature> = abi_c_signatures(abi, "switchblade_mac_")
         let blood_ops: Vec<AbiSignature> = abi_blood_signatures(host)
-        assert blood_ops.len() == 184
+        assert blood_ops.len() == 201
         assert std.text.count(host, "= \"switchblade_mac_") == blood_ops.len()
         assert c_ops.len() == blood_ops.len()
         for i in 0..blood_ops.len() {
@@ -383,6 +385,7 @@ test "every switchblade_mac op agrees with its C prototype on arity and return k
         assert abi_wire(c_ops) == abi_wire(blood_ops)
         for sym in [
             "switchblade_mac_set_panel_height",
+            "switchblade_mac_set_panel_resizable",
             "switchblade_mac_set_menu_bar_title",
             "switchblade_mac_camera_scan_read",
             "switchblade_mac_spotlight_cmd_space_active",
@@ -405,9 +408,10 @@ test "every switchblade_mac op agrees with its C prototype on arity and return k
             "switchblade_mac_snippets_pending",
             "switchblade_mac_snippets_take",
             "switchblade_mac_snippets_apply",
-            "switchblade_mac_set_summon_keys",
+            "switchblade_mac_set_summon_keys", "switchblade_mac_set_double_tap_hotkey",
             "switchblade_mac_set_hotkey_recorder",
             "switchblade_mac_read_summon_hotkey",
+            "switchblade_mac_read_hotkey_trigger",
             "switchblade_mac_set_cmd_tab_switcher",
             "switchblade_mac_windows_request",
             "switchblade_mac_windows_read",
@@ -464,8 +468,8 @@ test "every switchblade_mac op agrees with its C prototype on arity and return k
         assert !desktop_m.contains("setIcon:")
         let shell_lin: str = std.sys.Fs.read_text("libs/gui2/linux/shell_linux.c")?
         let win_panel: str = std.sys.Fs.read_text("libs/switchblade_host/win/panel_win.c")?
-        assert shell_lin.contains(" switchblade_mac_reset_panel_position(")
-        assert win_panel.contains(" switchblade_mac_reset_panel_position(")
+        assert shell_lin.contains(" switchblade_mac_reset_panel_position(") && shell_lin.contains(" switchblade_mac_start_file_drag(")
+        assert win_panel.contains(" switchblade_mac_reset_panel_position(") && win_panel.contains(" switchblade_mac_start_file_drag(") && win_panel.contains(" switchblade_mac_set_panel_resizable(")
         let lin_clip: str = std.sys.Fs.read_text("libs/gui2/linux/os_linux_clip.c")?
         let win_clip: str = std.sys.Fs.read_text("libs/switchblade_host/win/clip_win.c")?
         assert lin_clip.contains(" switchblade_mac_read_clipboard_for_paste(") && lin_clip.contains(" switchblade_mac_read_clipboard_image(") && lin_clip.contains(" switchblade_mac_drop_read(") && lin_clip.contains(" switchblade_mac_ax_paste_back_file(")
@@ -477,6 +481,8 @@ test "every switchblade_mac op agrees with its C prototype on arity and return k
         let win_stubs: str = std.sys.Fs.read_text("libs/switchblade_host/win/stubs_win.c")?
         assert lin_tools.contains(" switchblade_mac_screen_capture(") && lin_tools.contains(" switchblade_mac_screen_capture_read(")
         assert win_stubs.contains(" switchblade_mac_screen_capture(") && win_stubs.contains(" switchblade_mac_screen_capture_read(")
+        let win_audio: str = std.sys.Fs.read_text("libs/switchblade_host/win/audio_media_win.c")?
+        assert lin_tools.contains(" switchblade_mac_audio_read_passive(") && win_audio.contains(" switchblade_mac_audio_read_passive(")
         for ui_sym in [
             "blood_ui_present_frame",
             "blood_ui_poll",
@@ -533,6 +539,7 @@ test "every Menu event code maps to its HostMenuEvent" {
     assert host_menu_event(ui.HostEvent { a: MENU_STATUS_SETTINGS, ..ev }) == HostMenuEvent.StatusSettings
     assert host_menu_event(ui.HostEvent { a: MENU_TOGGLE_MENUBAR, ..ev }) == HostMenuEvent.ToggleMenuBar
     assert host_menu_event(ui.HostEvent { a: MENU_STATUS_JOIN_MEETING, ..ev }) == HostMenuEvent.StatusJoinMeeting
+    assert host_menu_event(ui.HostEvent { a: MENU_STATUS_KEEP_AWAKE_OFF, ..ev }) == HostMenuEvent.StatusKeepAwakeOff
     assert host_menu_event(ui.HostEvent { a: MENU_COLOR_PICKED, ..ev }) == HostMenuEvent.ColorPicked
     assert host_menu_event(ui.HostEvent { a: MENU_COLOR_CANCELLED, ..ev }) == HostMenuEvent.ColorCancelled
     assert host_menu_event(ui.HostEvent { a: MENU_SCHEDULE_READY, ..ev }) == HostMenuEvent.ScheduleReady
@@ -555,6 +562,7 @@ test "every Menu event code maps to its HostMenuEvent" {
     assert host_menu_event(ui.HostEvent { a: MENU_STORAGE_READY, ..ev }) == HostMenuEvent.StorageReady
     assert host_menu_event(ui.HostEvent { a: MENU_AUDIO_READY, ..ev }) == HostMenuEvent.AudioReady
     assert host_menu_event(ui.HostEvent { a: MENU_HOTKEY_STATUS, ..ev }) == HostMenuEvent.HotkeyStatus
+    assert host_menu_event(ui.HostEvent { a: MENU_EJECT_FAILED, ..ev }) == HostMenuEvent.EjectFailed
     assert host_menu_event(ui.HostEvent { a: MENU_MEDIA_READY, ..ev }) == HostMenuEvent.MediaReady
     assert host_menu_event(ui.HostEvent { a: MENU_APPS_READY, ..ev }) == HostMenuEvent.AppsReady
     assert host_menu_event(ui.HostEvent { a: MENU_SYSTEM_WAKE, ..ev }) == HostMenuEvent.SystemWake

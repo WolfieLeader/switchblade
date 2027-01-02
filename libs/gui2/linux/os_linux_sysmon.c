@@ -243,9 +243,8 @@ static bool sysmon_lin_netns_is_bridge(SysmonLinBridges *br, const char *iface, 
     return false;
 }
 
-// True for a virtual layer-3 tunnel (ARPHRD_NONE, 65534) with no backing physical device/.
-// Keeps raw-IP WWAN modems (which expose a parent device/ symlink) and virtual Ethernet (type 1).
-static bool sysmon_lin_is_virtual_l3_tunnel(const char *sys_net_root, const char *iface, size_t len) {
+static bool sysmon_lin_read_iface_type(const char *sys_net_root, const char *iface, size_t len,
+                                       unsigned long *type_out) {
     char path[640];
     int pn = snprintf(path, sizeof(path), "%s/%.*s/type", sys_net_root, (int)len, iface);
     if (pn <= 0 || (size_t)pn >= sizeof(path)) return false;
@@ -258,24 +257,95 @@ static bool sysmon_lin_is_virtual_l3_tunnel(const char *sys_net_root, const char
     sysmon_lin_chomp(line);
     char *endp = NULL;
     unsigned long t = strtoul(line, &endp, 10);
-    if (endp == line || *endp != '\0' || t != (unsigned long)ARPHRD_NONE) return false;
-    pn = snprintf(path, sizeof(path), "%s/%.*s/device", sys_net_root, (int)len, iface);
-    struct stat st;
-    if (pn > 0 && (size_t)pn < sizeof(path) && lstat(path, &st) == 0) return false;
+    if (endp == line || *endp != '\0') return false;
+    *type_out = t;
     return true;
 }
 
-static bool sysmon_lin_netns_is_tunnel(const char *iface, size_t len) {
+static bool sysmon_lin_has_device(const char *sys_net_root, const char *iface, size_t len) {
+    char path[640];
+    int pn = snprintf(path, sizeof(path), "%s/%.*s/device", sys_net_root, (int)len, iface);
+    struct stat st;
+    return pn > 0 && (size_t)pn < sizeof(path) && lstat(path, &st) == 0;
+}
+
+// True for a virtual layer-3 tunnel (ARPHRD_NONE, 65534) with no backing physical device/.
+// Keeps raw-IP WWAN modems (which expose a parent device/ symlink) and virtual Ethernet (type 1).
+static bool sysmon_lin_is_virtual_l3_tunnel(const char *sys_net_root, const char *iface, size_t len) {
+    unsigned long t = 0;
+    return sysmon_lin_read_iface_type(sys_net_root, iface, len, &t) &&
+           t == (unsigned long)ARPHRD_NONE &&
+           !sysmon_lin_has_device(sys_net_root, iface, len);
+}
+
+static bool sysmon_lin_netns_hwtype(const char *iface, size_t len, unsigned short *fam_out) {
     if (len >= IFNAMSIZ) return false;
     int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return false;
     struct ifreq ifr;
     memset(&ifr, 0, sizeof(ifr));
     memcpy(ifr.ifr_name, iface, len);
-    bool is_tun = (ioctl(fd, SIOCGIFHWADDR, &ifr) == 0) &&
-                  ((unsigned short)ifr.ifr_hwaddr.sa_family == (unsigned short)ARPHRD_NONE);
+    bool ok = ioctl(fd, SIOCGIFHWADDR, &ifr) == 0;
+    if (ok) *fam_out = (unsigned short)ifr.ifr_hwaddr.sa_family;
     close(fd);
-    return is_tun;
+    return ok;
+}
+
+static bool sysmon_lin_netns_is_tunnel(const char *iface, size_t len) {
+    unsigned short fam = 0;
+    return sysmon_lin_netns_hwtype(iface, len, &fam) && fam == (unsigned short)ARPHRD_NONE;
+}
+
+// True for a virtual PPP interface (ARPHRD_PPP, 512) with no backing device/ symlink.
+// Deferred in sysmon_lin_net_from so PPPoE/L2TP over an active NIC is skipped while a
+// standalone dial-up or serial mobile modem with no active underlay stays counted.
+static bool sysmon_lin_is_virtual_ppp(const char *sys_net_root, bool live_netns,
+                                      const char *iface, size_t len) {
+    if (!iface || len == 0u || len >= 64u || memchr(iface, '/', len) != NULL) return false;
+    if (sys_net_root && sys_net_root[0]) {
+        unsigned long t = 0;
+        if (sysmon_lin_read_iface_type(sys_net_root, iface, len, &t)) {
+            return t == (unsigned long)ARPHRD_PPP && !sysmon_lin_has_device(sys_net_root, iface, len);
+        }
+    }
+    unsigned short fam = 0;
+    return live_netns && sysmon_lin_netns_hwtype(iface, len, &fam) && fam == (unsigned short)ARPHRD_PPP;
+}
+
+static bool sysmon_lin_is_active_underlay(const char *sys_net_root, const char *iface, size_t len,
+                                          const char *stats) {
+    if (len >= 2u && iface[0] == 'l' && iface[1] == 'o') {
+        bool all_digits = true;
+        for (size_t i = 2u; i < len; i++) {
+            if (iface[i] < '0' || iface[i] > '9') { all_digits = false; break; }
+        }
+        if (all_digits) return false;
+    }
+    if (len >= 4u && memcmp(iface, "veth", 4u) == 0) return false;
+    if (sys_net_root && sys_net_root[0]) {
+        unsigned long t = 0;
+        if (sysmon_lin_read_iface_type(sys_net_root, iface, len, &t) && t == (unsigned long)ARPHRD_LOOPBACK) {
+            return false;
+        }
+        char path[640];
+        int pn = snprintf(path, sizeof(path), "%s/%.*s/operstate", sys_net_root, (int)len, iface);
+        if (pn > 0 && (size_t)pn < sizeof(path)) {
+            FILE *f = fopen(path, "r");
+            if (f) {
+                char st[32] = { 0 };
+                bool got = fgets(st, sizeof(st), f) != NULL;
+                fclose(f);
+                if (got) {
+                    sysmon_lin_chomp(st);
+                    if (strcmp(st, "down") == 0) return false;
+                }
+            }
+        }
+    }
+    unsigned long long rx = 0, tx = 0, skip = 0;
+    int got = sscanf(stats, " %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+                     &rx, &skip, &skip, &skip, &skip, &skip, &skip, &skip, &tx);
+    return (got >= 1 && rx > 0uLL) || (got >= 9 && tx > 0uLL);
 }
 
 // True when `iface` is a Linux bond master, bridge, 802.1Q VLAN, or VPN tunnel
@@ -323,6 +393,9 @@ static void sysmon_lin_net_from(SysmonLinOut *o, const char *proc_net_dev, const
     size_t proc_dir_len = sl ? (size_t)(sl - proc_net_dev) : 0u;
     bool live_netns = sys_net_root && strcmp(sys_net_root, "/sys/class/net") == 0;
     SysmonLinBridges br = { 0 };
+    char ppp_buf[4096];
+    SysmonLinOut ppp_out = { ppp_buf, sizeof(ppp_buf), 0u, false };
+    bool has_underlay = false;
     char line[512];
     while (fgets(line, sizeof(line), f)) {
         const char *colon = strchr(line, ':');
@@ -331,12 +404,28 @@ static void sysmon_lin_net_from(SysmonLinOut *o, const char *proc_net_dev, const
         while (name < colon && (*name == ' ' || *name == '\t')) name++;
         const char *end = colon;
         while (end > name && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        size_t nlen = (size_t)(end - name);
         if (sysmon_lin_is_stacked_iface(sys_net_root, proc_net_dev, proc_dir_len,
-                                        live_netns, &br, name, (size_t)(end - name))) continue;
+                                        live_netns, &br, name, nlen)) continue;
         sysmon_lin_chomp(line);
+        if (sysmon_lin_is_virtual_ppp(sys_net_root, live_netns, name, nlen)) {
+            sysmon_lin_put(&ppp_out, "NETDEV\t%s\n", line);
+            continue;
+        }
+        if (!has_underlay && sysmon_lin_is_active_underlay(sys_net_root, name, nlen, colon + 1)) {
+            has_underlay = true;
+        }
         sysmon_lin_put(o, "NETDEV\t%s\n", line);
     }
     fclose(f);
+    if (!has_underlay && ppp_out.len > 0u && !o->full) {
+        if (o->len + ppp_out.len <= o->cap) {
+            memcpy(o->buf + o->len, ppp_out.buf, ppp_out.len);
+            o->len += ppp_out.len;
+        } else {
+            o->full = true;
+        }
+    }
 }
 
 static void sysmon_lin_net(SysmonLinOut *o) {
@@ -350,92 +439,7 @@ size_t os_lin_sysmon_net_from(const char *proc_net_dev, const char *sys_net_root
     return o.len;
 }
 
-static bool sysmon_lin_parse_u64(const char *s, uint64_t *out) {
-    if (!s || s[0] < '0' || s[0] > '9') return false;
-    uint64_t v = 0u;
-    for (const char *p = s; *p; p++) {
-        if (*p < '0' || *p > '9') return false;
-        uint64_t d = (uint64_t)(*p - '0');
-        if (v > (UINT64_MAX - d) / 10u) return false;
-        v = v * 10u + d;
-    }
-    *out = v;
-    return true;
-}
-
-static uint32_t sysmon_lin_ratio_pct(uint64_t now, uint64_t full) {
-    if (full == 0u) return 0u;
-    if (now >= full) return 100u;
-    uint64_t pct = (now <= UINT64_MAX / 100u) ? (now * 100u) / full : now / (full / 100u);
-    return pct > 100u ? 100u : (uint32_t)pct;
-}
-
-static void sysmon_lin_battery_from(SysmonLinOut *o, const char *root) {
-    static const char *const files[] = {
-        "status", "capacity", "cycle_count", "energy_now", "energy_full", "energy_full_design", "power_now",
-        "charge_now", "charge_full", "charge_full_design", "current_now",
-    };
-    DIR *d = opendir(root);
-    if (!d) return;
-    char bat_dir[512] = { 0 };
-    bool ac_online = false;
-    struct dirent *de;
-    while ((de = readdir(d)) != NULL) {
-        if (de->d_name[0] == '.') continue;
-        char path[640], val[64];
-        int pn = snprintf(path, sizeof(path), "%s/%s/type", root, de->d_name);
-        if (pn <= 0 || (size_t)pn >= sizeof(path)) continue;
-        if (!sysmon_lin_read_line(path, val, sizeof(val))) continue;
-        if (strcmp(val, "Mains") == 0) {
-            pn = snprintf(path, sizeof(path), "%s/%s/online", root, de->d_name);
-            if (pn > 0 && (size_t)pn < sizeof(path) &&
-                sysmon_lin_read_line(path, val, sizeof(val)) && strcmp(val, "1") == 0) {
-                ac_online = true;
-            }
-        } else if (strcmp(val, "Battery") == 0 && !bat_dir[0]) {
-            pn = snprintf(path, sizeof(path), "%s/%s/scope", root, de->d_name);
-            if (pn > 0 && (size_t)pn < sizeof(path) &&
-                sysmon_lin_read_line(path, val, sizeof(val)) && strcmp(val, "Device") == 0) {
-                continue;
-            }
-            pn = snprintf(path, sizeof(path), "%s/%s/present", root, de->d_name);
-            if (pn > 0 && (size_t)pn < sizeof(path) &&
-                sysmon_lin_read_line(path, val, sizeof(val)) && strcmp(val, "0") == 0) {
-                continue;
-            }
-            int bn = snprintf(bat_dir, sizeof(bat_dir), "%s/%s", root, de->d_name);
-            if (bn <= 0 || (size_t)bn >= sizeof(bat_dir)) bat_dir[0] = '\0';
-        }
-    }
-    closedir(d);
-    if (ac_online) sysmon_lin_put(o, "PSU\tac_online\t1\n");
-    if (!bat_dir[0]) return;
-    bool has_cap = false, has_e_now = false, has_e_full = false, has_c_now = false, has_c_full = false;
-    uint64_t e_now = 0u, e_full = 0u, c_now = 0u, c_full = 0u;
-    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
-        char path[640], val[64];
-        int pn = snprintf(path, sizeof(path), "%s/%s", bat_dir, files[i]);
-        if (pn <= 0 || (size_t)pn >= sizeof(path)) continue;
-        if (!sysmon_lin_read_line(path, val, sizeof(val))) continue;
-        sysmon_lin_put(o, "PSU\t%s\t%s\n", files[i], val);
-        uint64_t v = 0u;
-        if (strcmp(files[i], "capacity") == 0) has_cap = sysmon_lin_parse_u64(val, &v);
-        else if (strcmp(files[i], "energy_now") == 0) has_e_now = sysmon_lin_parse_u64(val, &e_now);
-        else if (strcmp(files[i], "energy_full") == 0) has_e_full = sysmon_lin_parse_u64(val, &e_full);
-        else if (strcmp(files[i], "charge_now") == 0) has_c_now = sysmon_lin_parse_u64(val, &c_now);
-        else if (strcmp(files[i], "charge_full") == 0) has_c_full = sysmon_lin_parse_u64(val, &c_full);
-    }
-    // Some power_supply drivers omit `capacity` while exposing energy_* or charge_* counters.
-    // Derive it only when a valid pair is readable; otherwise omit it so unknown stays distinct
-    // from a measured 0%.
-    if (!has_cap) {
-        if (has_e_now && has_e_full && e_full > 0u) {
-            sysmon_lin_put(o, "PSU\tcapacity\t%u\n", sysmon_lin_ratio_pct(e_now, e_full));
-        } else if (has_c_now && has_c_full && c_full > 0u) {
-            sysmon_lin_put(o, "PSU\tcapacity\t%u\n", sysmon_lin_ratio_pct(c_now, c_full));
-        }
-    }
-}
+#include "os_linux_sysmon_bat.h"
 
 static void sysmon_lin_battery(SysmonLinOut *o) {
     sysmon_lin_battery_from(o, "/sys/class/power_supply");
@@ -650,9 +654,15 @@ static bool is_opencode_port(uint16_t port) {
     return port == OS_LIN_OPENCODE_PORT_V1 || port == OS_LIN_OPENCODE_PORT_V2;
 }
 
-uint16_t os_lin_find_pid_listen_port(const char *proc_root, uint64_t pid, const char *comm,
-                                     const OsLinListenSock *socks, size_t nsocks) {
-    if (!proc_root || !socks || nsocks == 0) return 0;
+static bool listen_port_before(uint16_t a, uint16_t b, bool is_oc) {
+    if (is_oc && is_opencode_port(a) != is_opencode_port(b)) return is_opencode_port(a);
+    return a < b;
+}
+
+size_t os_lin_find_pid_listen_ports(const char *proc_root, uint64_t pid, const char *comm,
+                                    const OsLinListenSock *socks, size_t nsocks,
+                                    uint16_t *out, size_t out_cap) {
+    if (!proc_root || !socks || nsocks == 0 || !out || out_cap == 0) return 0;
     char fd_path[1024];
     int n = snprintf(fd_path, sizeof(fd_path), "%s/%llu/fd", proc_root, (unsigned long long)pid);
     if (n <= 0 || (size_t)n >= sizeof(fd_path)) return 0;
@@ -660,7 +670,7 @@ uint16_t os_lin_find_pid_listen_port(const char *proc_root, uint64_t pid, const 
     if (!d) return 0;
     int dfd = dirfd(d);
     bool is_oc = comm && strncasecmp(comm, "opencode", 8) == 0;
-    uint16_t best = 0;
+    size_t count = 0;
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
@@ -674,14 +684,22 @@ uint16_t os_lin_find_pid_listen_port(const char *proc_root, uint64_t pid, const 
         if (inode == 0uLL || !end || end[0] != ']' || end[1] != '\0') continue;
         uint16_t port = lookup_listen_port(socks, nsocks, inode);
         if (port == 0) continue;
-        if (is_oc && is_opencode_port(port)) {
-            if (!is_opencode_port(best) || port < best) best = port;
-        } else if (best == 0 || (!(is_oc && is_opencode_port(best)) && port < best)) {
-            best = port;
-        }
+        size_t pos = 0;
+        while (pos < count && listen_port_before(out[pos], port, is_oc)) pos++;
+        if (pos < count && out[pos] == port) continue;
+        if (pos >= out_cap) continue;
+        if (count < out_cap) count++;
+        for (size_t i = count - 1u; i > pos; i--) out[i] = out[i - 1u];
+        out[pos] = port;
     }
     closedir(d);
-    return best;
+    return count;
+}
+
+uint16_t os_lin_find_pid_listen_port(const char *proc_root, uint64_t pid, const char *comm,
+                                     const OsLinListenSock *socks, size_t nsocks) {
+    uint16_t best = 0;
+    return os_lin_find_pid_listen_ports(proc_root, pid, comm, socks, nsocks, &best, 1u) > 0 ? best : 0u;
 }
 
 uint64_t switchblade_mac_list_processes(uint64_t host, uint8_t *buf, uint64_t cap) {
@@ -729,9 +747,17 @@ uint64_t switchblade_mac_list_processes(uint64_t host, uint8_t *buf, uint64_t ca
         ssize_t el = readlink(epath, exe, sizeof(exe) - 1);
         if (el > 0) { exe[el] = 0; sysmon_sanitize_tsv(exe); }
         uint32_t cpu_x10 = os_lin_proc_cpu_x10(pid, now_ns);
-        uint16_t port = (nsocks > 0) ? os_lin_find_pid_listen_port("/proc", pid, comm, socks, nsocks) : 0u;
-        int w = snprintf((char *)buf + off, (size_t)cap - off, "%llu\t%u\t%llu\t%u\t%s\t%s\n",
-                         (unsigned long long)pid, cpu_x10, (unsigned long long)mem_mb, (unsigned)port, comm, exe);
+        uint16_t ports[32];
+        size_t nports = (nsocks > 0) ? os_lin_find_pid_listen_ports("/proc", pid, comm, socks, nsocks, ports, 32u) : 0u;
+        char ports_buf[32 * 6 + 1] = "0";
+        size_t poff = 0;
+        for (size_t pi = 0; pi < nports && poff + 1u < sizeof(ports_buf); pi++) {
+            int pw = snprintf(ports_buf + poff, sizeof(ports_buf) - poff, pi == 0 ? "%u" : ",%u", (unsigned)ports[pi]);
+            if (pw <= 0 || poff + (size_t)pw >= sizeof(ports_buf)) { ports_buf[poff] = '\0'; break; }
+            poff += (size_t)pw;
+        }
+        int w = snprintf((char *)buf + off, (size_t)cap - off, "%llu\t%u\t%llu\t%s\t%s\t%s\n",
+                         (unsigned long long)pid, cpu_x10, (unsigned long long)mem_mb, ports_buf, comm, exe);
         if (w > 0 && off + (size_t)w < cap) off += (size_t)w;
         else break;
     }

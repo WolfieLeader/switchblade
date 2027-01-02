@@ -169,10 +169,15 @@ test "text drag ignores vertical/off-panel drift, avoids hover/row-click/refresh
                 }
                 assert st.input.query_cursor == 100 && st.input.query_anchor == 0
                 app_dispatch_event(mut st, mut vs, host, td_ptr(3, r.x - 40.0, 28.0, 0), 350)
-                assert st.input.query_cursor < 100
+                let l1 = st.input.query_cursor
+                assert l1 > 0 && l1 < 100
                 app_dispatch_event(mut st, mut vs, host, td_ptr(3, r.x - 40.0, 28.0, 0), 360)
+                assert st.input.query_cursor < l1
+                for step: u64 in 0..12 {
+                    app_dispatch_event(mut st, mut vs, host, td_ptr(3, r.x - 40.0, 28.0, 0), 361 + step)
+                }
                 assert st.input.query_cursor == 0 && st.input.query_anchor == 0
-                app_dispatch_event(mut st, mut vs, host, td_ptr(5, r.x - 40.0, 28.0, 0), 370)
+                app_dispatch_event(mut st, mut vs, host, td_ptr(5, r.x - 40.0, 28.0, 0), 380)
                 assert vs.text_drag is .None
             }
         }
@@ -376,7 +381,7 @@ test "double-click selects a word, triple-click selects all, and 4th click colla
                 app_set_query_plain(mut st, "purple elephant")
                 app_sync_query_metrics(mut st, host)
                 let t3: u64 = 7_000_000_000
-                let edge_x = SPINE_X + 66.0 // just right of space midpoint 65 -> pos 7 ("elephant")
+                let edge_x = SPINE_X + 71.0 // just inside "elephant" (70..150); -2 pt jitter crosses into space
                 td_click(mut st, mut vs, host, edge_x, 28.0, 0, t3)
                 app_dispatch_event(mut st, mut vs, host, td_ptr(4, edge_x, 28.0, 0), t3 + 100_000_000)
                 assert st.input.query_anchor == 7 && st.input.query_cursor == 15
@@ -557,6 +562,58 @@ test "Settings OpenCode Server URL and Default AI Command Model replace double-c
                     td_click(mut st, mut vs, host, lx + view_text_w("xaaaa", TYPE_LABEL, 0), my, MOD_SHIFT, 4_000_000_000)
                     assert sc_edit(st) == ("xaaaa bbbbbbbb", 5, 1)
                 }
+            }
+        }
+    }
+}
+
+test "double-click, triple-click, and drag select text in Translate and Scratchpad (#1486)" {
+    provide { std.sys.Host, std.os.Libc } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            for mode in [ViewMode.Translate, ViewMode.Scratchpad] {
+                let vs = LauncherViewState.new()
+                let st = test_launcher(ViewMode.Root, true)
+                st.visible = true
+                app_enter_mode(mut st, mut vs, host, mode)
+                app_set_query_plain(mut st, "purple elephant")
+                app_refresh_results(mut st, mut vs, host)
+                let r = if mode is ViewMode.Translate { tr_text_rect(false) } else { sp_text_rect() }
+                let x = r.x + view_text_w("purple elep", TYPE_HEADLINE, 0)
+                let y = r.y + 10.0
+
+                // Single-click places the caret with no selection.
+                td_click(mut st, mut vs, host, x, y, 0, 1_000_000_000)
+                let (lo1, hi1) = ti_sel_range(st.query, st.input.query_cursor, st.input.query_anchor)
+                assert lo1 == hi1 && lo1 == 11
+
+                // Double-click selects "elephant"; typing replaces it.
+                td_click(mut st, mut vs, host, x, y, 0, 1_150_000_000)
+                assert ti_selected_text(st.query, st.input.query_cursor, st.input.query_anchor) == "elephant"
+                app_dispatch_event(mut st, mut vs, host, td_text('x'), 1_250_000_000)
+                assert st.query == "purple x"
+
+                // Triple-click selects all; fourth click cycles back to a caret.
+                app_set_query_plain(mut st, "purple elephant")
+                app_refresh_results(mut st, mut vs, host)
+                td_click(mut st, mut vs, host, x, y, 0, 2_000_000_000)
+                td_click(mut st, mut vs, host, x, y, 0, 2_150_000_000)
+                td_click(mut st, mut vs, host, x, y, 0, 2_300_000_000)
+                assert ti_selected_text(st.query, st.input.query_cursor, st.input.query_anchor) == "purple elephant"
+                td_click(mut st, mut vs, host, x, y, 0, 2_450_000_000)
+                let (lo4, hi4) = ti_sel_range(st.query, st.input.query_cursor, st.input.query_anchor)
+                assert lo4 == hi4
+
+                // Single-click drag still selects by character across lines.
+                app_set_query_plain(mut st, "alpha\nbeta")
+                app_refresh_results(mut st, mut vs, host)
+                let x0 = r.x + view_text_w("al", TYPE_HEADLINE, 0)
+                let x1 = r.x + view_text_w("be", TYPE_HEADLINE, 0)
+                app_dispatch_event(mut st, mut vs, host, td_ptr(4, x0, r.y + 5.0, 0), 3_000_000_000)
+                app_dispatch_event(mut st, mut vs, host, td_ptr(3, x1, r.y + TR_LINE_H + 5.0, 0), 3_050_000_000)
+                app_dispatch_event(mut st, mut vs, host, td_ptr(5, x1, r.y + TR_LINE_H + 5.0, 0), 3_100_000_000)
+                assert vs.text_drag is .None
+                assert ti_selected_text(st.query, st.input.query_cursor, st.input.query_anchor) == "pha\nbe"
             }
         }
     }

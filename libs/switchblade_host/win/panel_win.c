@@ -16,6 +16,7 @@
 
 #include "../../ui/ui_host_abi.h"
 #include "../../ui/win/focus_win_core.h"
+#include "panel_win_core.h"
 
 extern void *ui_win_hwnd_for_host(uint64_t host);
 extern uint64_t blood_win_present_diag(uint64_t host, uint8_t *buf, uint64_t cap);
@@ -25,6 +26,8 @@ extern void switchblade_win_capture_target(HWND panel);
 extern uint64_t switchblade_win_camera_sync(uint64_t host);
 extern void switchblade_win_camera_shutdown(uint64_t host);
 extern void switchblade_win_preview_close(void);
+extern void switchblade_win_thumbs_release_previews(void);
+extern void switchblade_win_icons_set_light_theme(bool light);
 extern void switchblade_win_preview_destroy(void);
 extern void switchblade_win_preview_set_panel(void *panel);
 
@@ -32,8 +35,14 @@ static uint64_t g_active_host = 0u;
 // The window that was foreground when the panel was last shown: the one app the key retry may
 // activate over. NULL means the panel was launched visible (its summon target is unknown).
 static HWND g_show_foreground = NULL;
+static bool g_show_fg_is_shell_launcher = false;
 static ULONGLONG g_show_tick_ms = 0u;
+static ULONGLONG g_last_unsuppressed_blur_ms = 0u;
 static volatile LONG g_suppress_focus_restore = 0;
+
+uint64_t switchblade_win_active_host(void) {
+    return g_active_host;
+}
 static bool g_aumid_set = false;
 static HWND g_panel_hwnd = NULL;
 static WNDPROC g_prev_wndproc = NULL;
@@ -103,6 +112,33 @@ static bool is_shell_desktop_window(HWND hwnd) {
            _wcsicmp(cls, L"WorkerW") == 0 ||
            _wcsicmp(cls, L"Shell_TrayWnd") == 0 ||
            _wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0;
+}
+
+static bool is_shell_launcher_window(HWND hwnd) {
+    if (!hwnd) return false;
+    DWORD pid = 0u;
+    (void)GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0u) return false;
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc) return false;
+    wchar_t path[512];
+    DWORD len = (DWORD)(sizeof(path) / sizeof(path[0]));
+    BOOL ok = QueryFullProcessImageNameW(proc, 0u, path, &len);
+    CloseHandle(proc);
+    if (!ok || len == 0u) return false;
+    const wchar_t *base = path;
+    for (DWORD i = 0u; i < len; i++) {
+        if (path[i] == L'\\' || path[i] == L'/') base = path + i + 1u;
+    }
+    char ascii[64];
+    size_t n = 0u;
+    while (base[n] != 0) {
+        if (n + 1u >= sizeof(ascii) || base[n] > 0x7Fu) return false;
+        ascii[n] = (char)base[n];
+        n++;
+    }
+    ascii[n] = '\0';
+    return sb_panel_is_shell_launcher_exe(ascii);
 }
 
 static bool is_ime_window(HWND hwnd) {
@@ -196,27 +232,34 @@ static void center_panel_on_active_monitor(uint64_t host, HWND hwnd, HWND ref_fg
 static SwitchbladeGlassKnobs g_last_knobs;
 static uint64_t g_knobs_host = 0u;
 
+static_assert(SB_PANEL_BACKDROP_NONE == DWMSBT_NONE &&
+              SB_PANEL_BACKDROP_MAINWINDOW == DWMSBT_MAINWINDOW &&
+              SB_PANEL_BACKDROP_TRANSIENTWINDOW == DWMSBT_TRANSIENTWINDOW &&
+              SB_PANEL_BACKDROP_TABBEDWINDOW == DWMSBT_TABBEDWINDOW &&
+              SB_PANEL_CORNER_DONOTROUND == DWMWCP_DONOTROUND &&
+              SB_PANEL_CORNER_ROUND == DWMWCP_ROUND,
+              "panel_win_core.h DWM constants must match dwmapi.h");
+
 static uint64_t apply_glass_backdrop(HWND hwnd, const SwitchbladeGlassKnobs *knobs) {
     if (!hwnd || !knobs) return 1u;
     // Auto (0) uses transparent DComp (DWMSBT_NONE) so the 22 pt continuous-corner squircle
     // floats cleanly without DWM's 8 px corner box; explicit Mica/Acrylic/Tabbed opts into DWM.
-    uint32_t mode = (knobs->preset_id >> 14) & 7u;
     int backdrop = DWMSBT_NONE;
-    switch (mode) {
-        case 0u: backdrop = DWMSBT_NONE; break;
-        case 1u: backdrop = DWMSBT_MAINWINDOW; break;
-        case 2u: backdrop = DWMSBT_TRANSIENTWINDOW; break;
-        case 3u: backdrop = DWMSBT_TABBEDWINDOW; break;
-        case 4u: backdrop = DWMSBT_NONE; break;
-        default: return 1u;
-    }
-    int corner = (backdrop == DWMSBT_NONE) ? DWMWCP_DONOTROUND : DWMWCP_ROUND;
+    if (!sb_panel_decode_backdrop(knobs->preset_id, &backdrop)) return 1u;
+    // Apply DWMWA_SYSTEMBACKDROP_TYPE (Windows 11 22H2+) before extending the frame so
+    // E_INVALIDARG on Windows 10 or Windows 11 21H2 keeps margins at 0 and preserves the
+    // panel's own backing and rounded corners.
+    HRESULT hr = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
+    bool ok = SUCCEEDED(hr);
+    SbPanelBackdropFrame frame = sb_panel_backdrop_frame(backdrop, ok);
     COLORREF no_border = (COLORREF)DWMWA_COLOR_NONE;
-    (void)DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
+    // DWMWA_WINDOW_CORNER_PREFERENCE and DWMWA_BORDER_COLOR are Windows 11+; E_INVALIDARG on
+    // Windows 10 is harmless and intentionally ignored.
+    (void)DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &frame.corner, sizeof(frame.corner));
     (void)DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &no_border, sizeof(no_border));
-    MARGINS m = (backdrop == DWMSBT_NONE) ? (MARGINS){ 0, 0, 0, 0 } : (MARGINS){ -1, -1, -1, -1 };
+    MARGINS m = { frame.frame_margin, frame.frame_margin, frame.frame_margin, frame.frame_margin };
     (void)DwmExtendFrameIntoClientArea(hwnd, &m);
-    return SUCCEEDED(DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop))) ? 1u : 0u;
+    return ok ? 1u : 0u;
 }
 
 // libs/ui/win/shell_win.c resets panel DWM backdrop/corner attributes on WM_SETTINGCHANGE
@@ -250,12 +293,27 @@ static void panel_recenter_on_width_change(HWND hwnd, WINDOWPOS *pos) {
     pos->flags &= ~SWP_NOMOVE;
 }
 
+#define SB_PANEL_DISMISS_TIMER_ID ((UINT_PTR)0x53420546u)
+static void panel_dismiss_cancel(void);
+static bool panel_dismiss_start(HWND hwnd, ULONGLONG now_ms);
+static void panel_dismiss_tick(HWND hwnd);
+static bool panel_dismiss_suppresses_blur(ULONGLONG now_ms);
+
 static LRESULT CALLBACK panel_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_TIMER && wp == SB_PANEL_DISMISS_TIMER_ID && hwnd == g_panel_hwnd) {
+        panel_dismiss_tick(hwnd);
+        return 0;
+    }
+    if ((msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) &&
+        wp == VK_ESCAPE && (ULONG_PTR)GetMessageExtraInfo() == (ULONG_PTR)SB_PANEL_ESC_INJECT_TAG) {
+        return 0;
+    }
     if (msg == WM_WINDOWPOSCHANGING && lp != 0) {
         panel_recenter_on_width_change(hwnd, (WINDOWPOS *)lp);
     }
     WNDPROC prev = (hwnd == g_panel_hwnd) ? g_prev_wndproc : NULL;
     bool destroying = (msg == WM_NCDESTROY && hwnd == g_panel_hwnd);
+    if (destroying) panel_dismiss_cancel();
     if (destroying && prev && (WNDPROC)GetWindowLongPtrW(hwnd, GWLP_WNDPROC) == panel_wndproc) {
         (void)SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)prev);
     }
@@ -275,6 +333,7 @@ static LRESULT CALLBACK panel_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 }
 
 static void panel_detach_wndproc(void) {
+    panel_dismiss_cancel();
     if (!g_panel_hwnd) return;
     if (!IsWindow(g_panel_hwnd)) {
         g_panel_hwnd = NULL;
@@ -303,6 +362,7 @@ static void panel_attach_wndproc(HWND hwnd) {
 
 extern void switchblade_confetti_shutdown(uint64_t host);
 extern void switchblade_win_tray_shutdown(void);
+extern void switchblade_win_tray_note_panel_visible(bool visible, bool from_blur);
 extern void switchblade_win_keys_shutdown(void);
 
 // Feed Switchblade's requested capture instead of the generic UI shell's test keystrokes.
@@ -383,7 +443,10 @@ uint64_t switchblade_mac_attach_panel(uint64_t host, uint64_t corner_radius_q4, 
         // on_set_visible (the Windows show_after_attach path opens the shell hidden first).
         HWND hwnd = ui_win_hwnd_for_host(host);
         panel_attach_wndproc(hwnd);
-        if ((start_hidden & 1u) == 0u && hwnd && IsWindowVisible(hwnd)) schedule_focus_check(host);
+        if ((start_hidden & 1u) == 0u && hwnd && IsWindowVisible(hwnd)) {
+            switchblade_win_tray_note_panel_visible(true, false);
+            schedule_focus_check(host);
+        }
         switchblade_win_preview_set_panel(hwnd);
     }
     return 1u;
@@ -400,27 +463,55 @@ uint64_t switchblade_mac_on_set_visible(uint64_t host, uint64_t visible) {
                 // Capture before the Win32 show activates: this is the window the user summoned
                 // the panel over, and the only foreign window the key retry may activate over.
                 // A show over an already visible panel has no fresh summon target, so never retry.
-                if (!IsWindowVisible(hwnd)) {
+                panel_dismiss_cancel();
+                bool was_hidden = !IsWindowVisible(hwnd);
+                if (was_hidden) {
                     g_show_foreground = GetForegroundWindow();
+                    g_show_fg_is_shell_launcher = is_shell_launcher_window(g_show_foreground);
                     center_panel_on_active_monitor(host, hwnd, g_show_foreground);
                 } else if (GetForegroundWindow() != hwnd) {
                     g_show_foreground = NULL;
+                    g_show_fg_is_shell_launcher = false;
                 }
                 g_show_tick_ms = GetTickCount64();
+                g_last_unsuppressed_blur_ms = 0u;
+                switchblade_win_tray_note_panel_visible(true, false);
                 switchblade_win_capture_target(hwnd);
-                schedule_focus_check(host);
+                if (!(was_hidden && g_show_fg_is_shell_launcher &&
+                      panel_dismiss_start(hwnd, g_show_tick_ms))) {
+                    schedule_focus_check(host);
+                }
             }
         } else if (g_active_host == host) {
+            panel_dismiss_cancel();
             LONG suppressed = InterlockedExchange(&g_suppress_focus_restore, 0);
             HWND prev = g_show_foreground;
+            bool prev_is_shell_launcher = g_show_fg_is_shell_launcher;
             HWND hwnd = ui_win_hwnd_for_host(host);
+            ULONGLONG now = GetTickCount64();
+            bool from_blur = g_last_unsuppressed_blur_ms != 0u &&
+                             now >= g_last_unsuppressed_blur_ms &&
+                             (now - g_last_unsuppressed_blur_ms) <= 1000u;
+            g_last_unsuppressed_blur_ms = 0u;
             g_show_foreground = NULL;
+            g_show_fg_is_shell_launcher = false;
             g_show_tick_ms = 0u;
+            switchblade_win_tray_note_panel_visible(false, from_blur);
             switchblade_win_preview_close();
             switchblade_win_camera_shutdown(host);
+            if (hwnd) switchblade_win_thumbs_release_previews();
             HWND cur_fg = GetForegroundWindow();
-            if (!suppressed && prev && IsWindow(prev) && !window_is_ours(prev) &&
-                (cur_fg == NULL || cur_fg == hwnd || window_is_ours(cur_fg))) {
+            SbPanelRestoreState restore = {
+                .suppressed = (suppressed != 0),
+                .prev_hwnd = (uintptr_t)prev,
+                .prev_is_valid = (prev != NULL && IsWindow(prev) != FALSE),
+                .prev_is_ours = window_is_ours(prev),
+                .prev_is_shell_launcher = prev_is_shell_launcher,
+                .cur_fg = (uintptr_t)cur_fg,
+                .panel_hwnd = (uintptr_t)hwnd,
+                .cur_fg_is_ours = window_is_ours(cur_fg),
+            };
+            if (sb_panel_should_restore_foreground(restore)) {
                 (void)SetForegroundWindow(prev);
             }
         }
@@ -439,6 +530,12 @@ uint64_t switchblade_mac_set_panel_height(uint64_t host, uint64_t h_pt, uint64_t
     return 1u;
 }
 
+uint64_t switchblade_mac_set_panel_resizable(uint64_t host, uint64_t enabled) {
+    (void)host;
+    (void)enabled;
+    return 0u;
+}
+
 uint64_t switchblade_mac_detach_panel(uint64_t host) {
     switchblade_win_camera_shutdown(host);
     switchblade_win_preview_destroy();
@@ -452,6 +549,7 @@ uint64_t switchblade_mac_detach_panel(uint64_t host) {
         switchblade_win_capture_target(NULL);
         g_active_host = 0u;
         g_show_foreground = NULL;
+        g_show_fg_is_shell_launcher = false;
         (void)InterlockedExchange(&g_suppress_focus_restore, 0);
     }
     return 1u;
@@ -461,9 +559,13 @@ uint64_t switchblade_mac_should_suppress_blur(uint64_t host) {
     if (host == 0u || host != g_active_host) return 0u;
     HWND fg = GetForegroundWindow();
     if (fg && (window_is_ours(fg) || is_ime_window(fg))) return 1u;
-    if (g_show_tick_ms == 0u) return 0u;
     ULONGLONG now = GetTickCount64();
-    return (now >= g_show_tick_ms && (now - g_show_tick_ms) < 180u) ? 1u : 0u;
+    if ((g_show_tick_ms != 0u && now >= g_show_tick_ms && (now - g_show_tick_ms) < 180u) ||
+        panel_dismiss_suppresses_blur(now)) {
+        return 1u;
+    }
+    g_last_unsuppressed_blur_ms = now;
+    return 0u;
 }
 
 static HWND panel_thread_focus(HWND hwnd, DWORD owner_tid, DWORD self_tid) {
@@ -510,25 +612,57 @@ static bool panel_ensure_keyboard_focus(HWND hwnd) {
 // without the foreground, so only activate while the foreground is still the window the panel was
 // summoned over (or one of our own windows): a user who moved to an unrelated app between the show
 // and this check keeps it, and the panel's own blur handling dismisses instead.
+static void panel_force_foreground(HWND hwnd, HWND fg, bool fg_is_shell_launcher) {
+    (void)SetForegroundWindow(hwnd);
+    if (GetForegroundWindow() == hwnd) return;
+
+    // A zero-flag mouse input moves nothing, clicks nothing, and avoids keyboard-hook or Alt-state
+    // side effects, while refreshing foreground-activation eligibility when the summon chord's
+    // key-up went to the previous window or a Start/Search flyout holds the foreground lock.
+    INPUT nudge = { 0 };
+    nudge.type = INPUT_MOUSE;
+    (void)SendInput(1u, &nudge, (int)sizeof(nudge));
+    (void)SetForegroundWindow(hwnd);
+    if (GetForegroundWindow() == hwnd) return;
+
+    DWORD fg_tid = (fg && !IsHungAppWindow(fg)) ? GetWindowThreadProcessId(fg, NULL) : 0u;
+    DWORD self_tid = GetCurrentThreadId();
+    if (fg_tid != 0u && fg_tid != self_tid && AttachThreadInput(self_tid, fg_tid, TRUE)) {
+        (void)BringWindowToTop(hwnd);
+        (void)SetForegroundWindow(hwnd);
+        (void)AttachThreadInput(self_tid, fg_tid, FALSE);
+    }
+    if (GetForegroundWindow() == hwnd) return;
+
+    // Start/Search flyouts can still refuse SetForegroundWindow from an attached queue; request a
+    // window switch without injecting Escape or Alt (which could combine with a held summon key).
+    if (fg_is_shell_launcher && !IsHungAppWindow(hwnd)) {
+        SwitchToThisWindow(hwnd, TRUE);
+        if (GetForegroundWindow() != hwnd) (void)SetForegroundWindow(hwnd);
+    }
+}
+
+#include "panel_win_dismiss.h"
+
 uint64_t switchblade_mac_reassert_panel_key(uint64_t host) {
     if (host == 0u) return 0u;
     HWND hwnd = ui_win_hwnd_for_host(host);
     if (!hwnd || !IsWindowVisible(hwnd)) return 0u;
     HWND fg = GetForegroundWindow();
     if (fg == hwnd) return panel_ensure_keyboard_focus(hwnd) ? 1u : 0u;
-    if (!ui_win_may_reassert_foreground((uintptr_t)hwnd, (uintptr_t)fg,
-                                        (uintptr_t)g_show_foreground, window_is_ours(fg))) {
-        return 0u;
-    }
-    (void)SetForegroundWindow(hwnd);
-    if (GetForegroundWindow() != hwnd) {
-        DWORD fg_tid = (fg && !IsHungAppWindow(fg)) ? GetWindowThreadProcessId(fg, NULL) : 0u;
-        DWORD self_tid = GetCurrentThreadId();
-        if (fg_tid != 0u && fg_tid != self_tid && AttachThreadInput(self_tid, fg_tid, TRUE)) {
-            (void)SetForegroundWindow(hwnd);
-            (void)AttachThreadInput(self_tid, fg_tid, FALSE);
-        }
-    }
+    bool fg_is_ours = window_is_ours(fg);
+    bool fg_is_shell_launcher = !fg_is_ours && is_shell_launcher_window(fg);
+    bool fg_is_shell_handoff = fg_is_shell_launcher || (!fg_is_ours && is_shell_desktop_window(fg));
+    SbPanelReassertState st = {
+        .hwnd = (uintptr_t)hwnd,
+        .fg_hwnd = (uintptr_t)fg,
+        .show_fg_hwnd = (uintptr_t)g_show_foreground,
+        .fg_is_ours = fg_is_ours,
+        .show_fg_is_shell_launcher = g_show_fg_is_shell_launcher,
+        .fg_is_shell_handoff = fg_is_shell_handoff,
+    };
+    if (!sb_panel_may_reassert_foreground(st)) return 0u;
+    panel_force_foreground(hwnd, fg, fg_is_shell_launcher);
     // Claim keyboard focus after detaching: AttachThreadInput detach can leave
     // GetForegroundWindow() == hwnd and hwndActive == hwnd with hwndFocus == NULL.
     return panel_ensure_keyboard_focus(hwnd) ? 1u : 0u;
@@ -546,6 +680,13 @@ uint64_t switchblade_mac_start_drag(uint64_t host) {
     if (GetCapture() == hwnd) ReleaseCapture();
     (void)SendMessageW(hwnd, WM_NCLBUTTONDOWN, (WPARAM)HTCAPTION, MAKELPARAM(pt.x, pt.y));
     return 1u;
+}
+
+uint64_t switchblade_mac_start_file_drag(uint64_t host, const uint8_t *path, uint64_t path_len) {
+    (void)host;
+    (void)path;
+    (void)path_len;
+    return 0u;
 }
 
 // Re-center the panel at its default optical anchor on the active monitor (cursor, then window).
@@ -596,6 +737,7 @@ uint64_t switchblade_mac_set_glass_knobs(uint64_t host, const SwitchbladeGlassKn
     uint32_t r = (rgb >> 16) & 0xFFu, g = (rgb >> 8) & 0xFFu, b = rgb & 0xFFu;
     uint32_t luma = (r * 2126u + g * 7152u + b * 722u) / 10000u;
     (void)blood_ui_set_theme(host, luma >= 140u ? 1u : 0u);
+    switchblade_win_icons_set_light_theme(sb_panel_decode_light_appearance(g_last_knobs.preset_id));
     HWND hwnd = (HWND)ui_win_hwnd_for_host(host);
     return apply_glass_backdrop(hwnd, &g_last_knobs);
 }
@@ -604,6 +746,16 @@ uint64_t switchblade_mac_read_glass_knobs(uint64_t host, SwitchbladeGlassKnobs *
     if (!knobs || count < 1u || g_knobs_host != host) return 0u;
     knobs[0] = g_last_knobs;
     return 1u;
+}
+
+uint64_t switchblade_mac_set_glass_presets(uint64_t host, const uint8_t *tsv, uint64_t tsv_len) {
+    (void)host; (void)tsv; (void)tsv_len;
+    return 1u;
+}
+
+uint64_t switchblade_mac_read_glass_preset_name(uint64_t host, uint8_t *buf, uint64_t cap) {
+    (void)host; (void)buf; (void)cap;
+    return 0u;
 }
 
 uint64_t switchblade_mac_toggle_knobs(uint64_t host, uint64_t mode) {

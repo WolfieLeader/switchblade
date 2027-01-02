@@ -1,0 +1,4 @@
+/// Fail-closed `crypto.Crypto` stub for the browser demo; every operation returns `Unsupported`.
+namespace switchblade_crypto
+
+pub layer Live = { crypto.Disabled }

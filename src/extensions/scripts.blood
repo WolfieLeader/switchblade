@@ -384,7 +384,7 @@ priv fn parse_script_metadata_for(id: ScriptId, path: str, head_text: str, home:
         }
     }
     let ttl: str = if title.len() > 0 { title } else { script_pretty_title(file) }
-    let kw_low = std.text.lower(kws)
+    let kw_low = idx_lower(kws)
     let kw_terms = split_query_terms(std.text.replace(kw_low, ",", " "))
     let ws: Vec<u64> = []
     for kw in kw_terms { ws.push(compute_word_starts(kw)) }
@@ -393,13 +393,15 @@ priv fn parse_script_metadata_for(id: ScriptId, path: str, head_text: str, home:
     let takes_arg = args.len() > 0
     let arg_placeholder = if takes_arg { args[0].placeholder.clone() } else { "" }
     let slug = std.text.lower(file)
+    let title_lower = idx_lower(ttl)
+    let title_ws = compute_word_starts_for(ttl, title_lower)
     ScriptCmd {
         id,
         uri_key: "script:$slug",
         slug,
         path: path.clone(),
-        title_lower: std.text.lower(ttl),
-        ws_mask: compute_word_starts(ttl),
+        title_lower,
+        ws_mask: title_ws,
         title: ttl,
         subtitle: if subtitle.len() > 0 { subtitle } else { file },
         symbol: if symbol.len() > 0 { symbol } else { SCRIPT_DEFAULT_SYMBOL },
@@ -422,15 +424,16 @@ priv fn parse_script_metadata_for(id: ScriptId, path: str, head_text: str, home:
 priv fn new_path_script_cmd(id: ScriptId, path: str, subtitle: str) -> ScriptCmd {
     let file = script_file_name(path)
     let slug = std.text.lower(file)
-    let ws = compute_word_starts(file)
+    let title_lower = idx_lower(file)
+    let ws = compute_word_starts_for(file, title_lower)
     let sub = if subtitle.len() > 0 { subtitle.clone() } else { file.clone() }
     ScriptCmd {
         id,
         uri_key: "script:$slug",
-        slug: slug.clone(),
+        slug,
         path: path.clone(),
         title: file,
-        title_lower: slug,
+        title_lower,
         ws_mask: ws,
         subtitle: sub,
         symbol: SCRIPT_DEFAULT_SYMBOL,
@@ -588,10 +591,11 @@ pub fn ScriptCatalog.load_with_path(scripts_dir: str, path_env: str, user_home: 
     cat
 }
 
-/// Every executable in `~/.config/switchblade/scripts`, plus all `$PATH` executables on Linux.
-pub fn ScriptCatalog.load_from_dir(home: str) -> ScriptCatalog needs { Extensions, std.sys.Fs } {
+/// Every executable in `~/.config/switchblade/scripts`, plus `$PATH` executables on Linux when `scan_path` is true.
+pub fn ScriptCatalog.load_from_dir(home: str, scan_path: bool) -> ScriptCatalog needs { Extensions, std.sys.Fs } {
     if home.len() == 0 { return ScriptCatalog.new() }
     let on_linux = host_is_linux()
+    let do_scan = scan_path && on_linux
     let user_home = if !(store_custom_root(home) is .Some) {
         home.clone()
     } else if on_linux {
@@ -599,9 +603,9 @@ pub fn ScriptCatalog.load_from_dir(home: str) -> ScriptCatalog needs { Extension
     } else {
         ""
     }
-    let raw_path = if on_linux { host_linux_env_var("PATH") } else { "" }
-    let path_env = if on_linux && raw_path.len() == 0 { "/usr/local/bin:/usr/bin:/bin" } else { raw_path }
-    ScriptCatalog.load_with_path(host_scripts_dir(home), path_env, user_home, on_linux)
+    let raw_path = if do_scan { host_linux_env_var("PATH") } else { "" }
+    let path_env = if do_scan && raw_path.len() == 0 { "/usr/local/bin:/usr/bin:/bin" } else { raw_path }
+    ScriptCatalog.load_with_path(host_scripts_dir(home), path_env, user_home, do_scan)
 }
 
 priv fn script_at(cat: ScriptCatalog, id: ScriptId) -> ScriptCmd {
@@ -667,7 +671,13 @@ priv fn script_outcome(res: ScriptRunResult, title: str) -> ScriptOutcome {
         if text.len() == 0 { ScriptOutcome.Toast { msg: "Ran $title" } } else { ScriptOutcome.PasteOutput { text, label: title.clone() } }
     } else if res.copy_back {
         let text = std.text.trim_end(res.output)
-        if text.len() == 0 { ScriptOutcome.Toast { msg: "Ran $title" } } else { ScriptOutcome.CopyOutput { msg: "Copied output (${std.text.char_count(text)} chars)", text } }
+        if text.len() == 0 {
+            ScriptOutcome.Toast { msg: "Ran $title" }
+        } else {
+            let n = std.text.char_count(text)
+            let msg = if n == 1 { "Copied output (1 char)" } else { "Copied output ($n chars)" }
+            ScriptOutcome.CopyOutput { msg, text }
+        }
     } else {
         match res.mode {
             ScriptMode.Silent => ScriptOutcome.StayHidden
@@ -679,6 +689,11 @@ priv fn script_outcome(res: ScriptRunResult, title: str) -> ScriptOutcome {
 
 priv fn script_key(sc: ScriptCmd) -> str {
     sc.uri_key.clone()
+}
+
+priv fn script_has_key(cat: ScriptCatalog, key: str) -> bool {
+    for sc in cat.items { if sc.uri_key == key { return true } }
+    false
 }
 
 
