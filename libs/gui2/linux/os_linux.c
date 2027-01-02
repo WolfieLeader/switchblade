@@ -5,6 +5,7 @@
 #include "os_linux_motion.h"
 #include "os_linux_theme.h"
 #include "os_linux_term.h"
+#include "os_linux_scope.h"
 
 bool gui2_linux_has_cmd(const char *cmd) {
     if (!cmd || !cmd[0]) return false;
@@ -436,39 +437,48 @@ int os_lin_move_fd_above_stdio_cloexec(int fd) {
 
 // Double-fork detached launcher with CLOEXEC error pipe: reaps intermediate child synchronously
 // (zero zombies) and propagates chdir/execve errno back so broken targets return false immediately.
-bool os_lin_spawn_detached_exec_env(const char *exact_path, char *const argv[], const char *work_dir, bool in_terminal, size_t argc, bool scrub_env, const char *env_arg, const char *env_sel) {
+static bool os_lin_spawn_detached_impl(const char *exact_path, char *const argv[], const char *work_dir, bool in_terminal, size_t argc, bool scrub_env, const char *env_arg, const char *env_sel, const char *scope_hint) {
     if (!argv || !argv[0] || !argv[0][0]) return false;
     int err_pipe[2];
     if (pipe2(err_pipe, O_CLOEXEC) != 0) return false;
+    OsLinScopeGate gate;
+    os_lin_scope_gate_open(&gate, scope_hint, argv, argc, in_terminal);
 
     pid_t mid = fork();
     if (mid < 0) {
+        os_lin_scope_gate_close_all(&gate);
         close(err_pipe[0]);
         close(err_pipe[1]);
         return false;
     }
     if (mid == 0) {
         close(err_pipe[0]);
+        os_lin_scope_gate_mid_enter(&gate);
         pid_t grand = fork();
         if (grand < 0) {
             int err = errno ? errno : EAGAIN;
+            os_lin_scope_gate_mid_report(&gate, -1);
             os_lin_write_all_fd(err_pipe[1], &err, sizeof(err));
             close(err_pipe[1]);
             _exit(1);
         }
         if (grand > 0) {
+            os_lin_scope_gate_mid_report(&gate, grand);
             close(err_pipe[1]);
             _exit(0);
         }
         int efd = os_lin_move_fd_above_stdio_cloexec(err_pipe[1]);
+        int gfd = os_lin_scope_gate_child_take(&gate);
         os_lin_detach_stdio();
         if (scrub_env) os_lin_apply_subtask_env(env_arg, env_sel);
         if (work_dir && work_dir[0] && chdir(work_dir) != 0) {
             int err = errno ? errno : ENOENT;
+            if (gfd >= 0) close(gfd);
             os_lin_write_all_fd(efd, &err, sizeof(err));
             close(efd);
             _exit(126);
         }
+        os_lin_scope_gate_child_wait(gfd);
         if (in_terminal) {
             exec_in_terminal(argv, argc);
         } else if (exact_path && exact_path[0]) {
@@ -483,20 +493,30 @@ bool os_lin_spawn_detached_exec_env(const char *exact_path, char *const argv[], 
     }
 
     close(err_pipe[1]);
+    os_lin_scope_gate_parent_enter(&gate);
     int mid_st = -1;
     pid_t wr = os_lin_waitpid_nointr(mid, &mid_st, 0);
+    bool mid_ok = (wr == mid && WIFEXITED(mid_st) && WEXITSTATUS(mid_st) == 0);
+    (void)os_lin_scope_gate_parent_finish(&gate, mid_ok);
     int child_err = 0;
     ssize_t nr;
     do {
         nr = read(err_pipe[0], &child_err, sizeof(child_err));
     } while (nr < 0 && errno == EINTR);
     close(err_pipe[0]);
-    if (wr != mid || !WIFEXITED(mid_st) || WEXITSTATUS(mid_st) != 0) return false;
-    return nr == 0 && child_err == 0;
+    return mid_ok && nr == 0 && child_err == 0;
+}
+
+bool os_lin_spawn_detached_exec_env(const char *exact_path, char *const argv[], const char *work_dir, bool in_terminal, size_t argc, bool scrub_env, const char *env_arg, const char *env_sel) {
+    return os_lin_spawn_detached_impl(exact_path, argv, work_dir, in_terminal, argc, scrub_env, env_arg, env_sel, NULL);
 }
 
 bool os_lin_spawn_detached_exec(const char *exact_path, char *const argv[], const char *work_dir, bool in_terminal, size_t argc) {
-    return os_lin_spawn_detached_exec_env(exact_path, argv, work_dir, in_terminal, argc, false, NULL, NULL);
+    return os_lin_spawn_detached_impl(exact_path, argv, work_dir, in_terminal, argc, false, NULL, NULL, NULL);
+}
+
+bool os_lin_spawn_detached_exec_scoped(const char *exact_path, char *const argv[], const char *work_dir, bool in_terminal, size_t argc, const char *scope_hint) {
+    return os_lin_spawn_detached_impl(exact_path, argv, work_dir, in_terminal, argc, false, NULL, NULL, scope_hint);
 }
 
 // ============================================================================
@@ -505,10 +525,17 @@ bool os_lin_spawn_detached_exec(const char *exact_path, char *const argv[], cons
 uint64_t blood_ui_set_dock_icon_visible(uint64_t host, uint64_t visible) { (void)host; (void)visible; return 1; }
 uint64_t blood_ui_set_screen_share_private(uint64_t host, uint64_t hidden) { (void)host; (void)hidden; return 1; }
 uint64_t blood_ui_haptic(uint64_t host, uint64_t kind) { (void)host; (void)kind; return 0; }
+uint64_t switchblade_mac_set_glass_presets(uint64_t host, const uint8_t *tsv, uint64_t tsv_len) { (void)host; (void)tsv; (void)tsv_len; return 1; }
+uint64_t switchblade_mac_read_glass_preset_name(uint64_t host, uint8_t *buf, uint64_t cap) { (void)host; (void)buf; (void)cap; return 0; }
 uint64_t switchblade_mac_toggle_knobs(uint64_t host, uint64_t mode) { (void)host; (void)mode; return 0; }
 uint64_t switchblade_mac_set_menu_bar_visible(uint64_t host, uint64_t visible) { (void)host; (void)visible; return 1; }
 uint64_t switchblade_mac_set_menu_bar_title(uint64_t host, const uint8_t *title, uint64_t title_len) { (void)host; (void)title; (void)title_len; return 1; }
 uint64_t switchblade_mac_set_menu_bar_meeting(uint64_t host, const uint8_t *line, uint64_t line_len) { (void)host; (void)line; (void)line_len; return 1; }
+uint64_t switchblade_mac_set_floating_timer(uint64_t host, uint64_t timer_id, uint64_t state, const uint8_t *clock, uint64_t clock_len) { (void)host; (void)timer_id; (void)state; (void)clock; (void)clock_len; return 0; }
+uint64_t switchblade_mac_location_auth_status(uint64_t host) { (void)host; return 0; }
+uint64_t switchblade_mac_location_request(uint64_t host, uint64_t allow_prompt) { (void)host; (void)allow_prompt; return 0; }
+uint64_t switchblade_mac_location_read(uint64_t host, uint8_t *buf, uint64_t cap) { (void)host; (void)buf; (void)cap; return 0; }
+uint64_t switchblade_mac_location_cancel(uint64_t host) { (void)host; return 0; }
 uint64_t switchblade_mac_should_reduce_motion(void) { return os_lin_should_reduce_motion(); }
 
 bool os_lin_mkdir_p_0700(const char *dir) {
@@ -613,6 +640,43 @@ uint64_t switchblade_mac_stdin_readline(uint8_t *b, uint64_t c) {
 }
 
 // The locale the weather defaults to: LC_ALL, then LC_MEASUREMENT, then LANG (no temperature setting).
+static void os_lin_read_tz(char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    char raw[PATH_MAX];
+    const char *src = getenv("TZ");
+    if (src && src[0] == ':') src++;
+    if (!src || !src[0]) {
+        ssize_t rl = readlink("/etc/localtime", raw, sizeof(raw) - 1u);
+        if (rl > 0) {
+            raw[rl] = '\0';
+            const char *zi = strstr(raw, "zoneinfo/");
+            src = zi ? zi + 9 : NULL;
+        }
+    }
+    if (!src || !src[0]) {
+        FILE *fp = fopen("/etc/timezone", "r");
+        if (fp) {
+            if (fgets(raw, (int)sizeof(raw), fp)) {
+                size_t len = strlen(raw);
+                while (len > 0 && (raw[len - 1u] == '\n' || raw[len - 1u] == '\r' || raw[len - 1u] == ' ')) raw[--len] = '\0';
+                src = raw;
+            }
+            fclose(fp);
+        }
+    }
+    if (!src || !src[0]) return;
+    const char *zi = strstr(src, "zoneinfo/");
+    if (zi) src = zi + 9;
+    size_t i = 0;
+    for (; src[i] && i + 1u < cap; i++) {
+        unsigned char ch = (unsigned char)src[i];
+        if (ch < 0x20u || ch > 0x7eu) { out[0] = '\0'; return; }
+        out[i] = (char)ch;
+    }
+    out[i] = '\0';
+}
+
 uint64_t switchblade_mac_weather_locale(uint8_t *b, uint64_t c) {
     if (!b || c == 0) return 0;
     const char *names[3] = { "LC_ALL", "LC_MEASUREMENT", "LANG" };
@@ -621,7 +685,9 @@ uint64_t switchblade_mac_weather_locale(uint8_t *b, uint64_t c) {
         const char *v = getenv(names[i]);
         if (v && v[0] != 0) { loc = v; break; }
     }
-    int n = snprintf((char *)b, (size_t)c, "-\t%s", loc);
+    char tz[128];
+    os_lin_read_tz(tz, sizeof(tz));
+    int n = snprintf((char *)b, (size_t)c, "-\t%s\t\t\t%s", loc, tz);
     if (n <= 0) return 0;
     return (uint64_t)n < c ? (uint64_t)n : c - 1u;
 }
@@ -647,6 +713,7 @@ uint64_t switchblade_mac_spotlight_cmd_space_active(void) { return 0; }
 uint64_t switchblade_mac_set_spotlight_cmd_space(uint64_t enabled) { (void)enabled; return 0; }
 uint64_t switchblade_mac_open_keyboard_shortcuts(void) { return 0; }
 uint64_t switchblade_mac_set_panel_height(uint64_t host, uint64_t h_pt, uint64_t sync_tx) { return gui2_linux_shell_set_panel_height(host, h_pt, sync_tx != 0uLL); }
+uint64_t switchblade_mac_set_panel_resizable(uint64_t host, uint64_t enabled) { (void)host; (void)enabled; return 0uLL; }
 uint64_t switchblade_mac_set_app_icon(const uint8_t *slug, uint64_t len) { (void)slug; (void)len; return 0; }
 uint64_t switchblade_mac_app_icon_path(const uint8_t *slug, uint64_t slug_len, uint8_t *out, uint64_t out_cap) { (void)slug; (void)slug_len; (void)out; (void)out_cap; return 0; }
 uint64_t switchblade_mac_camera_start(uint64_t h) { (void)h; return 0; }
@@ -663,8 +730,8 @@ uint64_t switchblade_mac_open_camera_settings(void) { return 0; }
 uint64_t switchblade_mac_ax_read_context(uint64_t host, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_ai_capture_selection(uint64_t host);
 uint64_t switchblade_mac_ai_toast(uint64_t h, const uint8_t *t, uint64_t tl, uint64_t ttl) { (void)h;(void)t;(void)tl;(void)ttl; return 0; }
-uint64_t switchblade_mac_ai_pin_target(uint64_t h) { (void)h; return 1; }
-uint64_t switchblade_mac_ai_paste_back(uint64_t h, const uint8_t *t, uint64_t tl) { return switchblade_mac_ax_paste_back(h, t, tl, 0); }
+uint64_t switchblade_mac_ai_pin_target(uint64_t host);
+uint64_t switchblade_mac_ai_paste_back(uint64_t host, const uint8_t *text, uint64_t text_len);
 uint64_t switchblade_mac_emoji_semantic_init(uint64_t h, const uint8_t *t, uint64_t tl) { (void)h;(void)t;(void)tl; return 0; }
 uint64_t switchblade_mac_emoji_semantic_query(const uint8_t *q, uint64_t ql, uint8_t *o, uint64_t oc) { (void)q;(void)ql;(void)o;(void)oc; return 0; }
 uint64_t switchblade_mac_snippets_sync(uint64_t h, const uint8_t *t, uint64_t tl) { (void)h;(void)t;(void)tl; return 0; }
@@ -673,12 +740,14 @@ uint64_t switchblade_mac_snippets_take(uint64_t h, uint8_t *b, uint64_t c) { (vo
 uint64_t switchblade_mac_snippets_apply(uint64_t h, const uint8_t *t, uint64_t tl, uint64_t cb) { (void)h;(void)t;(void)tl;(void)cb; return 0; }
 uint64_t switchblade_mac_set_hotkey_recorder(uint64_t host, uint64_t enabled);
 uint64_t switchblade_mac_read_summon_hotkey(uint64_t host, uint8_t *buf, uint64_t cap);
+uint64_t switchblade_mac_read_hotkey_trigger(uint64_t host, uint64_t id, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_set_summon_keys(uint64_t h, uint64_t k, uint64_t m) { (void)h;(void)k;(void)m; return 0; }
+uint64_t switchblade_mac_set_double_tap_hotkey(uint64_t h, uint64_t id, uint64_t m) { (void)h;(void)id;(void)m; return 0; }
 uint64_t switchblade_mac_set_cmd_tab_switcher(uint64_t h, uint64_t e) { (void)h;(void)e; return 0; }
 uint64_t switchblade_mac_windows_request(uint64_t h) { (void)h; return 0; }
 uint64_t switchblade_mac_windows_read(uint64_t h, uint8_t *b, uint64_t c) { (void)h;(void)b;(void)c; return 0; }
 uint64_t switchblade_mac_windows_action(uint64_t h, uint64_t w, uint64_t p, uint64_t o) { (void)h;(void)w;(void)p;(void)o; return 0; }
-uint64_t switchblade_mac_storage_scan(uint64_t h, const uint8_t *p, uint64_t l) { (void)h;(void)p;(void)l; return 0; }
+uint64_t switchblade_mac_storage_scan(uint64_t h, const uint8_t *p, uint64_t l, uint64_t r) { (void)h;(void)p;(void)l;(void)r; return 0; }
 uint64_t switchblade_mac_import_review(uint64_t h, const uint8_t *p, uint64_t n, uint64_t r, uint64_t s, uint64_t e) {
     (void)h; (void)p; (void)n; (void)r; (void)s; (void)e;
     return 0;
@@ -706,7 +775,7 @@ uint64_t switchblade_mac_screenshots_search(uint64_t h, uint64_t s, const uint8_
 uint64_t switchblade_mac_screenshots_read(uint64_t h, uint8_t *b, uint64_t c) { (void)h;(void)b;(void)c; return 0; }
 uint64_t switchblade_mac_open_dialog_status(uint64_t h) { (void)h; return 0; }
 uint64_t switchblade_mac_open_dialog_use(uint64_t h, uint64_t s, const uint8_t *p, uint64_t l) { (void)h;(void)s;(void)p;(void)l; return 0; }
-uint64_t switchblade_mac_clipboard_watch(uint64_t h, uint64_t e) { (void)h;(void)e; return 0; }
+uint64_t switchblade_mac_clipboard_watch(uint64_t host, uint64_t enabled);
 uint64_t switchblade_mac_present_diag(uint64_t h, uint8_t *b, uint64_t c) { (void)h;(void)b;(void)c; return 0; }
 
 // Sibling-module ABI prototypes checked against switchblade_abi.h (os_linux_{clip,apps,scripts,sysmon,wm}.c).

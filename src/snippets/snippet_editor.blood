@@ -134,41 +134,53 @@ priv fn snip_ed_insert_in(f: SnipEdField, clean: str) -> (str, u64, u64) {
     ti_replace_sel(f.text, f.cursor, f.anchor, clean)
 }
 
-priv fn snip_ed_backspace_in(f: SnipEdField, mods: KeyMods) -> (str, u64, u64) {
-    if ti_has_sel(f.text, f.cursor, f.anchor) {
-        ti_replace_sel(f.text, f.cursor, f.anchor, "")
-    } else if mods.cmd {
-        ti_delete_range(f.text, 0, f.cursor)
-    } else if mods.alt {
-        ti_delete_range(f.text, ti_prev_word(f.text, f.cursor), f.cursor)
-    } else {
-        ti_delete_range(f.text, ti_prev_char(f.text, f.cursor), f.cursor)
+/// End byte of the line containing `from`, stopping before a trailing `\r\n` or `\n`.
+priv fn snip_ed_line_end(text: str, from: u64) -> u64 {
+    match find_byte_at(text, '\n', from) {
+        .Some(nl) => if nl > 0 && text.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        .None => text.len()
     }
 }
 
-priv fn snip_ed_move_in(f: SnipEdField, right: bool, mods: KeyMods) -> (u64, u64) {
-    let target: u64 = if mods.cmd {
-        if right { f.text.len() } else { 0 }
-    } else if mods.alt {
-        if right { ti_next_word(f.text, f.cursor) } else { ti_prev_word(f.text, f.cursor) }
-    } else if !mods.shift && ti_has_sel(f.text, f.cursor, f.anchor) {
-        let (lo, hi) = ti_sel_range(f.text, f.cursor, f.anchor)
-        if right { hi } else { lo }
-    } else if right {
-        ti_next_char(f.text, f.cursor)
-    } else {
-        ti_prev_char(f.text, f.cursor)
-    }
-    ti_move(f.text, f.cursor, f.anchor, target, mods.shift)
+priv fn snip_ed_line_bounds(text: str, pos: u64) -> (u64, u64) {
+    let c = ti_clamp(text, pos)
+    let (_, start) = snip_line_of(text, c)
+    (start, snip_ed_line_end(text, c))
+}
+
+priv fn snip_ed_backspace_in(f: SnipEdField, mods: KeyMods, win: bool) -> (str, u64, u64) {
+    let (start, _) = snip_ed_line_bounds(f.text, f.cursor)
+    ti_backspace_at(f.text, f.cursor, f.anchor, start, mods, win)
+}
+
+priv fn snip_ed_delete_in(f: SnipEdField, mods: KeyMods, win: bool) -> (str, u64, u64) {
+    ti_delete_forward_at(f.text, f.cursor, f.anchor, mods, win)
+}
+
+priv fn snip_ed_move_in(f: SnipEdField, right: bool, mods: KeyMods, win: bool) -> (u64, u64) {
+    let (start, end) = snip_ed_line_bounds(f.text, f.cursor)
+    ti_move_horiz(f.text, f.cursor, f.anchor, start, end, right, mods, win)
+}
+
+priv fn snip_ed_line_edge_in(f: SnipEdField, end_edge: bool, extend: bool) -> (u64, u64) {
+    let (start, end) = snip_ed_line_bounds(f.text, f.cursor)
+    ti_move(f.text, f.cursor, f.anchor, if end_edge { end } else { start }, extend)
 }
 
 priv fn snip_ed_selected_in(f: SnipEdField) -> str {
     if ti_has_sel(f.text, f.cursor, f.anchor) { ti_selected_text(f.text, f.cursor, f.anchor) } else { f.text.clone() }
 }
 
+priv fn snip_ed_cut_in(f: SnipEdField) -> Option<(str, str, u64, u64)> {
+    if !ti_has_sel(f.text, f.cursor, f.anchor) { return .None }
+    let picked = ti_selected_text(f.text, f.cursor, f.anchor)
+    let (s, c, a) = ti_replace_sel(f.text, f.cursor, f.anchor, "")
+    .Some((picked, s, c, a))
+}
+
 /// Type or paste `ins` over the selection; metadata fields stay one line (line breaks become spaces).
 pub fn SnippetEditorState.insert_text(mut ed: SnippetEditorState, ins: str) {
-    let clean = if ed.field is SnippetField.Content { ins.clone() } else { std.text.replace(std.text.replace(std.text.replace(ins, "\r\n", " "), "\n", " "), "\r", " ") }
+    let clean = if ed.field is SnippetField.Content { ins.clone() } else { clip_flatten_line(ins) }
     let (s, c, a) = match ed.field {
         SnippetField.Name => snip_ed_insert_in(ed.name, clean),
         SnippetField.Keyword => snip_ed_insert_in(ed.keyword, clean),
@@ -185,25 +197,63 @@ pub fn SnippetEditorState.newline(mut ed: SnippetEditorState) -> bool {
     true
 }
 
-pub fn SnippetEditorState.backspace(mut ed: SnippetEditorState, mods: KeyMods) {
+pub fn SnippetEditorState.backspace(mut ed: SnippetEditorState, mods: KeyMods, platform: Platform) {
+    let win = platform.is_windows()
     let (s, c, a) = match ed.field {
-        SnippetField.Name => snip_ed_backspace_in(ed.name, mods),
-        SnippetField.Keyword => snip_ed_backspace_in(ed.keyword, mods),
-        SnippetField.Content => snip_ed_backspace_in(ed.content, mods),
-        SnippetField.Symbol => snip_ed_backspace_in(ed.symbol, mods),
+        SnippetField.Name => snip_ed_backspace_in(ed.name, mods, win),
+        SnippetField.Keyword => snip_ed_backspace_in(ed.keyword, mods, win),
+        SnippetField.Content => snip_ed_backspace_in(ed.content, mods, win),
+        SnippetField.Symbol => snip_ed_backspace_in(ed.symbol, mods, win),
     }
     SnippetEditorState.set_active(mut ed, s, c, a)
 }
 
-/// ←/→ by character, ⌥ by word, ⌘ to the ends; ⇧ extends the selection.
-pub fn SnippetEditorState.move_cursor(mut ed: SnippetEditorState, right: bool, mods: KeyMods) {
+pub fn SnippetEditorState.delete_forward(mut ed: SnippetEditorState, mods: KeyMods, platform: Platform) {
+    let win = platform.is_windows()
+    let (s, c, a) = match ed.field {
+        SnippetField.Name => snip_ed_delete_in(ed.name, mods, win),
+        SnippetField.Keyword => snip_ed_delete_in(ed.keyword, mods, win),
+        SnippetField.Content => snip_ed_delete_in(ed.content, mods, win),
+        SnippetField.Symbol => snip_ed_delete_in(ed.symbol, mods, win),
+    }
+    SnippetEditorState.set_active(mut ed, s, c, a)
+}
+
+/// ←/→ by character, word (⌥ or Windows Ctrl), or current line edge (⌘); ⇧ extends the selection.
+pub fn SnippetEditorState.move_cursor(mut ed: SnippetEditorState, right: bool, mods: KeyMods, platform: Platform) {
+    let win = platform.is_windows()
     let (nc, na) = match ed.field {
-        SnippetField.Name => snip_ed_move_in(ed.name, right, mods),
-        SnippetField.Keyword => snip_ed_move_in(ed.keyword, right, mods),
-        SnippetField.Content => snip_ed_move_in(ed.content, right, mods),
-        SnippetField.Symbol => snip_ed_move_in(ed.symbol, right, mods),
+        SnippetField.Name => snip_ed_move_in(ed.name, right, mods, win),
+        SnippetField.Keyword => snip_ed_move_in(ed.keyword, right, mods, win),
+        SnippetField.Content => snip_ed_move_in(ed.content, right, mods, win),
+        SnippetField.Symbol => snip_ed_move_in(ed.symbol, right, mods, win),
     }
     SnippetEditorState.set_selection(mut ed, nc, na)
+}
+
+/// Move to the start or end of the current line (Home/End); ⇧ extends the selection.
+pub fn SnippetEditorState.move_line_edge(mut ed: SnippetEditorState, end_edge: bool, mods: KeyMods) {
+    let extend = mods.shift
+    let (nc, na) = match ed.field {
+        SnippetField.Name => snip_ed_line_edge_in(ed.name, end_edge, extend),
+        SnippetField.Keyword => snip_ed_line_edge_in(ed.keyword, end_edge, extend),
+        SnippetField.Content => snip_ed_line_edge_in(ed.content, end_edge, extend),
+        SnippetField.Symbol => snip_ed_line_edge_in(ed.symbol, end_edge, extend),
+    }
+    SnippetEditorState.set_selection(mut ed, nc, na)
+}
+
+/// Remove and return the focused field's selection, or `""` when nothing is selected.
+pub fn SnippetEditorState.cut_selection(mut ed: SnippetEditorState) -> str {
+    let cut = match ed.field {
+        SnippetField.Name => snip_ed_cut_in(ed.name),
+        SnippetField.Keyword => snip_ed_cut_in(ed.keyword),
+        SnippetField.Content => snip_ed_cut_in(ed.content),
+        SnippetField.Symbol => snip_ed_cut_in(ed.symbol),
+    }
+    let .Some((picked, s, c, a)) = cut else { return "" }
+    SnippetEditorState.set_active(mut ed, s, c, a)
+    picked
 }
 
 pub fn SnippetEditorState.select_all(mut ed: SnippetEditorState) {
@@ -270,23 +320,25 @@ priv fn snippet_edit_verdict(store: SnippetStore, ed: SnippetEditorState) -> Sni
     }
 }
 
-/// Move through the template without crossing a UTF-8 boundary or jumping out of the field.
+/// Move through the template without crossing a UTF-8 boundary, splitting CRLF, or jumping out of the field.
 pub fn SnippetEditorState.move_line(mut ed: SnippetEditorState, down: bool, mods: KeyMods) {
-    let cursor = ed.content.cursor
+    let cursor = ti_clamp(ed.content.text, ed.content.cursor)
     let anchor = ed.content.anchor
-    let (_, start) = snip_line_of(ed.content.text, cursor)
+    let (start, cur_end) = snip_ed_line_bounds(ed.content.text, cursor)
     let target = if down {
-        let end = find_byte_at(ed.content.text, '\n', cursor) ?? return ()
-        end + 1
+        let nl = find_byte_at(ed.content.text, '\n', cursor) ?? return ()
+        nl + 1
     } else {
         if start == 0 { return () }
         let (_, prev) = snip_line_of(ed.content.text, start - 1)
         prev
     }
+    let target_end = snip_ed_line_end(ed.content.text, target)
     let pos = target
-    let column = std.text.char_count(ed.content.text[start..cursor])
+    let col_end = std.num.min(cursor, cur_end)
+    let column = std.text.grapheme_count(ed.content.text[start..col_end])
     for _ in 0..column {
-        if pos == ed.content.text.len() || ed.content.text.byte(pos) == '\n' { break () }
+        if pos >= target_end { break () }
         pos = ti_next_char(ed.content.text, pos)
     }
     SnippetEditorState.set_selection(mut ed, pos, if mods.shift { anchor } else { pos })

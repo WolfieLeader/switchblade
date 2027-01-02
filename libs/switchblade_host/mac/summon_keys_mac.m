@@ -355,6 +355,40 @@ static CGEventMask sk_event_mask(bool hyper) {
     return mask;
 }
 
+// CGEventTapCreate strips KeyDown/KeyUp instead of returning NULL when non-key bits remain and
+// WindowServer has not yet granted key-monitoring trust (e.g. early login). Reject key-blind taps
+// so Hyperkey never remaps Caps Lock -> F18 behind a tap that cannot see F18.
+static bool sk_tap_keeps_keys(CGEventTapLocation loc) {
+    uint32_t count = 0, got = 0;
+    if (CGGetEventTapList(0, NULL, &count) != kCGErrorSuccess || count == 0) return true;
+    uint32_t cap = count + 8u;
+    CGEventTapInformation *list = calloc(cap, sizeof(*list));
+    if (!list) return true;
+    CGError err = CGGetEventTapList(cap, list, &got);
+    CGEventMask need = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp);
+    pid_t self = getpid();
+    bool saw_self = false, ok = false;
+    for (uint32_t i = 0; err == kCGErrorSuccess && i < got && i < cap; i++) {
+        if (list[i].tappingProcess != self || list[i].tapPoint != loc ||
+            list[i].options != kCGEventTapOptionDefault || list[i].processBeingTapped != 0) continue;
+        saw_self = true;
+        if ((list[i].eventsOfInterest & need) == need) { ok = true; break; }
+    }
+    free(list);
+    return err != kCGErrorSuccess || !saw_self || ok;
+}
+
+static CFMachPortRef sk_create_tap(CGEventTapLocation loc, CGEventMask mask) {
+    CFMachPortRef tap = CGEventTapCreate(loc, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, sk_tap_cb, NULL);
+    CGEventMask keys = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp);
+    if (tap && mask != keys && !sk_tap_keeps_keys(loc)) {
+        CFMachPortInvalidate(tap);
+        CFRelease(tap);
+        return NULL;
+    }
+    return tap;
+}
+
 static void sk_start(void);
 
 static void *sk_thread_main(void *arg) {
@@ -373,8 +407,8 @@ static void *sk_thread_main(void *arg) {
         g_sk_output = g2_serial_queue("com.anomaly.switchblade.key-output", QOS_CLASS_USER_INITIATED);
     });
     // The HID tap sees the hotkey before macOS dispatches it; a session tap is the fallback.
-    CFMachPortRef tap = CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, sk_tap_cb, NULL);
-    if (!tap) tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, sk_tap_cb, NULL);
+    CFMachPortRef tap = sk_create_tap(kCGHIDEventTap, mask);
+    if (!tap) tap = sk_create_tap(kCGSessionEventTap, mask);
     CFRunLoopSourceRef src = tap ? CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) : NULL;
     if (!src) {
         if (tap) { CFMachPortInvalidate(tap); CFRelease(tap); }
@@ -388,6 +422,13 @@ static void *sk_thread_main(void *arg) {
     atomic_store(&g_sk_live, true);
     bool reconfigure = false;
     while (atomic_load(&g_sk_live) && CFMachPortIsValid(tap)) {
+        if (!CGEventTapIsEnabled(tap)) {
+            // Drain any queued disable event first so explicit user disable keeps UINT64_MAX.
+            @autoreleasepool { (void)CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, false); }
+            if (atomic_exchange(&g_sk_live, false))
+                atomic_store(&g_sk_retry, tap_retry_deadline(atomic_load(&g_sk_retry), sk_now_ns(), true));
+            break;
+        }
         if (!sk_needed() || mask != sk_event_mask(atomic_load(&g_sk_hyper_requested))) {
             reconfigure = true;
             break;
@@ -486,13 +527,14 @@ static void sk_sync_tap_on_main(void) {
     else sk_uninstall_on_main();
 }
 
-// Opt-in double-tap modifier summon (#765). Uses passive NSEvent global + local monitors
-// installed only while a double-tap binding is active. Global flagsChanged and mouse-down
-// monitors work without Accessibility; keyDown is watched globally when trusted, locally
-// always, and via CGEventSourceCounterForEventType so chords like Cmd+C cancel cleanly
+// Opt-in double-tap modifier hotkeys (#765, #1157). Uses passive NSEvent global + local monitors
+// installed only while at least one double-tap binding is active. Global flagsChanged and
+// mouse-down monitors work without Accessibility; keyDown is watched globally when trusted,
+// locally always, and via CGEventSourceCounterForEventType so chords like Cmd+C cancel cleanly
 // even without Accessibility (and without ever inspecting which key was pressed).
-static _Atomic uint32_t g_dt_mod = 0u;
-static SbDoubleTapState g_dt;
+static _Atomic uint32_t g_dt_mask = 0u;
+static SbDoubleTapMap   g_dt_map;
+static SbDoubleTapBank  g_dt;
 static uint32_t         g_dt_key_count;
 static id               g_dt_global_obs = nil;
 static id               g_dt_local_obs = nil;
@@ -515,48 +557,45 @@ static void dt_uninstall_on_main(void) {
     if (g_dt_global_obs) { [NSEvent removeMonitor:g_dt_global_obs]; g_dt_global_obs = nil; }
     if (g_dt_local_obs) { [NSEvent removeMonitor:g_dt_local_obs]; g_dt_local_obs = nil; }
     g_dt_global_has_keydown = false;
-    sb_double_tap_reset(&g_dt);
+    sb_double_tap_bank_reset(&g_dt);
 }
 
 static void dt_handle_event_on_main(NSEvent *ev) {
-    uint32_t target = atomic_load(&g_dt_mod);
-    if (target == 0u || atomic_load(&g_sk_shutdown) || !switchblade_session_on_console() ||
-        IsSecureEventInputEnabled() || atomic_load(&g_sk_recorder) != 0uLL) {
-        sb_double_tap_reset(&g_dt);
+    if (atomic_load(&g_dt_mask) == 0u || atomic_load(&g_sk_shutdown) ||
+        !switchblade_session_on_console() || IsSecureEventInputEnabled() ||
+        atomic_load(&g_sk_recorder) != 0uLL) {
+        sb_double_tap_bank_reset(&g_dt);
         return;
     }
     CGEventRef cg = ev.CGEvent;
     if (cg && (uint64_t)CGEventGetIntegerValueField(cg, kCGEventSourceUserData) == SWITCHBLADE_SYNTH_EVENT_TAG) {
-        sb_double_tap_cancel(&g_dt);
+        sb_double_tap_bank_cancel(&g_dt);
         return;
     }
-    if (ev.type != NSEventTypeFlagsChanged) {
-        sb_double_tap_cancel(&g_dt);
+    if (ev.type != NSEventTypeFlagsChanged || ev.keyCode == kVK_CapsLock || ev.keyCode == kVK_Function) {
+        sb_double_tap_bank_cancel(&g_dt);
         return;
     }
-    if (ev.keyCode == kVK_CapsLock || ev.keyCode == kVK_Function) {
-        sb_double_tap_cancel(&g_dt);
-        return;
-    }
-    sb_double_tap_on_key_counter(&g_dt, &g_dt_key_count, dt_key_down_counter());
+    sb_double_tap_bank_on_key_counter(&g_dt, &g_dt_key_count, dt_key_down_counter());
     NSEventModifierFlags flags = ev.modifierFlags;
+    uint32_t mods = dt_ns_mods(flags);
     if ((flags & NSEventModifierFlagFunction) != 0) {
-        if ((dt_ns_mods(flags) & target) != 0u) sb_double_tap_cancel(&g_dt);
-        else sb_double_tap_reset(&g_dt);
+        sb_double_tap_bank_on_extra_mod(&g_dt, mods);
         return;
     }
-    uint64_t now_ms = sk_now_ns() / NSEC_PER_MSEC;
-    if (sb_double_tap_on_mods(&g_dt, target, dt_ns_mods(flags), now_ms)) {
+    uint32_t fired = sb_double_tap_bank_on_mods(&g_dt, &g_dt_map, mods, sk_now_ns() / NSEC_PER_MSEC);
+    if (fired != 0u) {
         SwitchbladeDesktop *d = desktop_current();
         uint64_t host = (d && !d->headless) ? d->host : 0uLL;
-        if (host) (void)blood_ui_post_event(host, SWITCHBLADE_EV_HOTKEY, 0u, 1, 0);
+        if (host) (void)blood_ui_post_event(host, SWITCHBLADE_EV_HOTKEY, 0u, (int64_t)fired, 0);
     }
 }
 
-static bool dt_sync_on_main(uint32_t target) {
-    atomic_store(&g_dt_mod, target);
-    sb_double_tap_reset(&g_dt);
-    if (target == 0u || switchblade_desktop_is_headless() || atomic_load(&g_sk_shutdown)) {
+static bool dt_sync_on_main(void) {
+    uint32_t mask = sb_double_tap_map_mask(&g_dt_map);
+    atomic_store(&g_dt_mask, mask);
+    sb_double_tap_bank_reset(&g_dt);
+    if (mask == 0u || switchblade_desktop_is_headless() || atomic_load(&g_sk_shutdown)) {
         dt_uninstall_on_main();
         return false;
     }
@@ -584,11 +623,42 @@ static bool dt_sync_on_main(uint32_t target) {
     }
     if (!g_dt_global_obs || !g_dt_local_obs) {
         dt_uninstall_on_main();
-        atomic_store(&g_dt_mod, 0u);
         return false;
     }
     g_dt_key_count = dt_key_down_counter();
     return true;
+}
+
+static bool dt_bind_on_main(uint32_t hotkey_id, uint32_t dt_mod) {
+    SbDoubleTapMap prev = g_dt_map;
+    if (!sb_double_tap_map_bind(&g_dt_map, hotkey_id, dt_mod)) return false;
+    if (dt_sync_on_main()) return true;
+    g_dt_map = prev;
+    atomic_store(&g_dt_mask, sb_double_tap_map_mask(&g_dt_map));
+    return false;
+}
+
+uint64_t switchblade_mac_set_double_tap_hotkey(uint64_t host, uint64_t hotkey_id, uint64_t mods) {
+    if (hotkey_id == 0uLL || hotkey_id > 0x7FFFFFFFuLL) return 0uLL;
+    if (mods == 0uLL) {
+        if (atomic_load(&g_dt_mask) == 0u) return 0uLL;
+        __block bool changed = false;
+        @autoreleasepool {
+            sk_on_main(^{
+                changed = sb_double_tap_map_unbind(&g_dt_map, (uint32_t)hotkey_id);
+                if (changed) (void)dt_sync_on_main();
+            });
+        }
+        return changed ? 1uLL : 0uLL;
+    }
+    uint32_t dt_mod = sb_double_tap_target(SB_SUMMON_KEY_DOUBLE_TAP, mods);
+    if (host == 0uLL || dt_mod == 0u || mods != (uint64_t)dt_mod) return 0uLL;
+    atomic_store(&g_sk_host, host);
+    __block bool ok = false;
+    @autoreleasepool {
+        sk_on_main(^{ ok = dt_bind_on_main((uint32_t)hotkey_id, dt_mod); });
+    }
+    return ok ? 1uLL : 0uLL;
 }
 
 uint64_t switchblade_mac_set_summon_keys(uint64_t host, uint64_t key_code, uint64_t mods) {
@@ -601,13 +671,17 @@ uint64_t switchblade_mac_set_summon_keys(uint64_t host, uint64_t key_code, uint6
     sk_arm(&g_sk, hk, (uint32_t)(mods & SK_MOD_MASK));
     pthread_mutex_unlock(&g_sk_mu);
     if (host == 0uLL && !arm && dt_mod == 0u && !atomic_load(&g_sk_live) &&
-        atomic_load(&g_dt_mod) == 0u && atomic_load(&g_sk_host) == 0uLL) return 0uLL;
+        atomic_load(&g_dt_mask) == 0u && atomic_load(&g_sk_host) == 0uLL) return 0uLL;
     __block bool live = false;
     @autoreleasepool {
         sk_on_main(^{
             sk_sync_tap_on_main();
-            bool dt_live = dt_sync_on_main(dt_mod);
-            live = dt_mod != 0u ? dt_live : atomic_load(&g_sk_live);
+            if (dt_mod != 0u) {
+                live = dt_bind_on_main(SB_DT_SUMMON_ID, dt_mod);
+            } else {
+                if (sb_double_tap_map_unbind(&g_dt_map, SB_DT_SUMMON_ID)) (void)dt_sync_on_main();
+                live = atomic_load(&g_sk_live);
+            }
         });
     }
     return live ? 1uLL : 0uLL;
@@ -626,12 +700,18 @@ uint64_t switchblade_mac_read_summon_hotkey(uint64_t host, uint8_t *buf, uint64_
     return 0uLL;
 }
 
-uint64_t switchblade_mac_set_cmd_tab_switcher(uint64_t host, uint64_t enabled) {
+uint64_t switchblade_mac_read_hotkey_trigger(uint64_t host, uint64_t id, uint8_t *buf, uint64_t cap) {
+    (void)host; (void)id; (void)buf; (void)cap;
+    return 0uLL;
+}
+
+uint64_t switchblade_mac_set_cmd_tab_switcher(uint64_t host, uint64_t flags) {
     if (host) atomic_store(&g_sk_host, host);
-    bool on = enabled != 0uLL;
+    bool on = (flags & SWITCHBLADE_CMD_TAB_ON) != 0uLL;
+    bool grave = on && (flags & SWITCHBLADE_CMD_TAB_GRAVE) != 0uLL;
     atomic_store(&g_sk_cmd_tab_on, on);
     pthread_mutex_lock(&g_sk_mu);
-    sk_set_cmd_tab(&g_sk, on);
+    sk_set_cmd_tab(&g_sk, on, grave);
     pthread_mutex_unlock(&g_sk_mu);
     __block bool live = false;
     @autoreleasepool {
@@ -657,7 +737,7 @@ bool switchblade_summon_keys_set_hyper(bool on, bool shift, uint32_t quick) {
 }
 
 void switchblade_summon_keys_on_console(bool on_console) {
-    sb_double_tap_reset(&g_dt);
+    sb_double_tap_bank_reset(&g_dt);
     if (!on_console) {
         pthread_mutex_lock(&g_sk_mu);
         sk_hyper_reset(&g_sk);
@@ -674,8 +754,7 @@ void switchblade_summon_keys_on_console(bool on_console) {
 
 void switchblade_summon_keys_on_trust(bool trusted) {
     atomic_store(&g_sk_trusted, trusted);
-    uint32_t dt_mod = atomic_load(&g_dt_mod);
-    if (dt_mod != 0u) (void)dt_sync_on_main(dt_mod);
+    if (atomic_load(&g_dt_mask) != 0u) (void)dt_sync_on_main();
     if (!trusted) {
         sk_uninstall_on_main();
         return;
@@ -705,9 +784,10 @@ void switchblade_summon_keys_on_visible(bool visible) {
 void switchblade_summon_keys_shutdown(void) {
     atomic_store(&g_sk_shutdown, true);
     switchblade_hyperkey_shutdown();
-    atomic_store(&g_dt_mod, 0u);
+    atomic_store(&g_dt_mask, 0u);
     @autoreleasepool {
         sk_on_main(^{
+            sb_double_tap_map_clear(&g_dt_map);
             dt_uninstall_on_main();
             sk_uninstall_on_main();
         });

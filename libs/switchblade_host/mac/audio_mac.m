@@ -1,6 +1,6 @@
 // CoreAudio output and input switching, system volume and mute for Switchblade (libs/switchblade_host/mac/audio_mac.m):
 // - all CoreAudio HAL calls run on a dedicated serial background queue so a stalled coreaudiod never hangs the main thread
-// - reads return the latest cached TSV snapshot immediately, coalesce background refreshes, and post SWITCHBLADE_MENU_AUDIO_READY on change
+// - explicit reads wait briefly for a fresh or in-flight probe when stale and healthy; passive reads return the cache immediately; both coalesce refreshes and post SWITCHBLADE_MENU_AUDIO_READY on change
 // - setters run on the same serial queue with a bounded wait (skipped when stalled) and refresh the cache right after writing
 // Blood never calls the setters in demo, headless or test runs.
 #import <Foundation/Foundation.h>
@@ -21,8 +21,11 @@
 // Minimum gap between read-triggered refreshes so draining a freshly posted
 // SWITCHBLADE_MENU_AUDIO_READY snapshot does not immediately re-probe CoreAudio.
 #define AUDIO_REFRESH_COOLDOWN_NS (50uLL * NSEC_PER_MSEC)
+// Short bounded wait when a stale read starts a fresh probe on a healthy queue so shortcuts
+// see external volume, mute and device changes without hanging on a stalled coreaudiod.
+#define AUDIO_READ_WAIT_NS (20uLL * NSEC_PER_MSEC)
 // Upper bound a setter waits for the serial audio queue when CoreAudio is responsive;
-// reads never wait, and setters return 0 immediately once an operation is stalled.
+// setters return 0 immediately once an operation is stalled.
 #define AUDIO_WRITE_WAIT_NS (100uLL * NSEC_PER_MSEC)
 
 static AudioObjectPropertyAddress audio_addr(AudioObjectPropertySelector sel, AudioObjectPropertyScope scope, AudioObjectPropertyElement el) {
@@ -45,6 +48,15 @@ static bool audio_has_streams(AudioObjectID dev, AudioObjectPropertyScope scope)
     UInt32 size = 0;
     if (AudioObjectGetPropertyDataSize(dev, &a, 0, NULL, &size) != noErr) return false;
     return size >= sizeof(AudioStreamID);
+}
+
+static bool audio_can_be_default(AudioObjectID dev, AudioObjectPropertyScope scope) {
+    AudioObjectPropertyAddress a = audio_addr(kAudioDevicePropertyDeviceCanBeDefaultDevice, scope, kAudioObjectPropertyElementMain);
+    if (!AudioObjectHasProperty(dev, &a)) return true;
+    UInt32 can = 1u;
+    UInt32 size = sizeof(can);
+    if (AudioObjectGetPropertyData(dev, &a, 0, NULL, &size, &can) != noErr) return true;
+    return can != 0u;
 }
 
 static NSString *audio_device_name(AudioObjectID dev) {
@@ -93,10 +105,44 @@ typedef struct {
     char uid_hash[AUDIO_UID_HASH_HEX + 1u];
 } AudioSeenDev;
 
+typedef struct {
+    AudioObjectID id;
+    Float32 vol;
+} AudioPreMute;
+
 // Accessed exclusively on audio_queue().
 static AudioSeenDev g_audio_seen[AUDIO_MAX_DEVICES];
 static UInt32 g_audio_seen_count = 0u;
-static Float32 g_audio_pre_mute_vol = 0.5f;
+static AudioPreMute g_audio_pre_mute[AUDIO_MAX_DEVICES];
+static UInt32 g_audio_pre_mute_next = 0u;
+
+static void audio_save_pre_mute(AudioObjectID dev, Float32 vol) {
+    if (dev == kAudioObjectUnknown || vol <= 0.01f) return;
+    for (UInt32 i = 0; i < AUDIO_MAX_DEVICES; i++) {
+        if (g_audio_pre_mute[i].id == dev) {
+            g_audio_pre_mute[i].vol = vol;
+            return;
+        }
+    }
+    for (UInt32 i = 0; i < AUDIO_MAX_DEVICES; i++) {
+        if (g_audio_pre_mute[i].id == kAudioObjectUnknown) {
+            g_audio_pre_mute[i] = (AudioPreMute){ .id = dev, .vol = vol };
+            return;
+        }
+    }
+    UInt32 slot = g_audio_pre_mute_next % AUDIO_MAX_DEVICES;
+    g_audio_pre_mute[slot] = (AudioPreMute){ .id = dev, .vol = vol };
+    g_audio_pre_mute_next = (slot + 1u) % AUDIO_MAX_DEVICES;
+}
+
+static Float32 audio_load_pre_mute(AudioObjectID dev) {
+    for (UInt32 i = 0; i < AUDIO_MAX_DEVICES; i++) {
+        if (g_audio_pre_mute[i].id == dev && g_audio_pre_mute[i].vol > 0.01f) {
+            return g_audio_pre_mute[i].vol;
+        }
+    }
+    return 0.5f;
+}
 
 // Protects the cached snapshot and scheduling flags only; never held across CoreAudio IPC,
 // dispatch_async, or host notifications.
@@ -109,6 +155,11 @@ static bool g_audio_pending = false;
 static bool g_audio_dirty = true;
 static bool g_audio_write_queued = false;
 static bool g_audio_stalled = false;
+static bool g_audio_read_slow = false;
+// On-demand completion groups for blocking readers joining an in-flight or queued follow-up probe.
+// Each non-nil group has been entered exactly once and is left once by audio_run_refresh().
+static dispatch_group_t g_audio_cur_group = nil;
+static dispatch_group_t g_audio_next_group = nil;
 
 static dispatch_queue_t audio_queue(void) {
     static dispatch_queue_t q = NULL;
@@ -266,7 +317,8 @@ static NSData *audio_probe_snapshot(void) {
                     bool input = pass == 1;
                     for (UInt32 i = 0; i < n; i++) {
                         AudioObjectID dev = ids[i];
-                        if (!audio_has_streams(dev, input ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput)) continue;
+                        AudioObjectPropertyScope scope = input ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput;
+                        if (!audio_has_streams(dev, scope) || !audio_can_be_default(dev, scope)) continue;
                         if (has_hash[i]) {
                             audio_append_dev_with_uid(out, dev, input, input ? def_in : def_out, audio_transport_word(dev), audio_device_name(dev), hashes[i]);
                         } else {
@@ -287,10 +339,11 @@ static void audio_notify_ready(void) {
     if (live != 0uLL) switchblade_desktop_notify_host(live, SWITCHBLADE_MENU_AUDIO_READY);
 }
 
-static bool audio_publish_snapshot(NSData *snap, bool from_refresh, bool *out_rerun) {
+static bool audio_publish_snapshot(NSData *snap, bool from_refresh, bool *out_rerun, dispatch_group_t *out_done) {
     uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     bool changed = false;
     bool rerun = false;
+    dispatch_group_t done = nil;
     os_unfair_lock_lock(&g_audio_lock);
     if (snap && snap.length > 0) {
         changed = !g_audio_cache || ![g_audio_cache isEqualToData:snap];
@@ -299,16 +352,22 @@ static bool audio_publish_snapshot(NSData *snap, bool from_refresh, bool *out_re
     }
     g_audio_op_started_ns = 0uLL;
     g_audio_stalled = false;
+    g_audio_read_slow = false;
     if (from_refresh) {
+        done = g_audio_cur_group;
         if (g_audio_pending) {
             g_audio_pending = false;
+            g_audio_cur_group = g_audio_next_group;
+            g_audio_next_group = nil;
             rerun = true;
         } else {
+            g_audio_cur_group = nil;
             g_audio_in_flight = false;
         }
     }
     os_unfair_lock_unlock(&g_audio_lock);
     if (out_rerun) *out_rerun = rerun;
+    if (out_done) *out_done = done;
     return changed;
 }
 
@@ -321,26 +380,48 @@ static void audio_run_refresh(void) {
 
     NSData *snap = audio_probe_snapshot();
     bool rerun = false;
-    bool changed = audio_publish_snapshot(snap, true, &rerun);
-    if (changed) audio_notify_ready();
+    dispatch_group_t done = nil;
+    bool changed = audio_publish_snapshot(snap, true, &rerun, &done);
+    if (done) dispatch_group_leave(done);
     if (rerun) {
         dispatch_async(audio_queue(), ^{
             audio_run_refresh();
         });
     }
+    if (changed) audio_notify_ready();
 }
 
-static bool audio_schedule_refresh_locked(uint64_t now_ns) {
-    bool stale = g_audio_dirty || !g_audio_cache ||
+static bool audio_cache_stale_locked(uint64_t now_ns) {
+    return g_audio_dirty || !g_audio_cache ||
         (now_ns >= g_audio_cache_ns && (now_ns - g_audio_cache_ns) >= AUDIO_REFRESH_COOLDOWN_NS);
-    if (!stale) return false;
+}
+
+static bool audio_schedule_refresh_locked(void) {
     if (g_audio_in_flight) {
         g_audio_pending = true;
         return false;
     }
     g_audio_in_flight = true;
     g_audio_pending = false;
+    g_audio_read_slow = false;
     return true;
+}
+
+static dispatch_group_t audio_wait_group_locked(void) {
+    // Join the queued follow-up once the running probe has started so explicit callers observe
+    // external changes made after the running probe already sampled CoreAudio.
+    if (g_audio_pending && g_audio_op_started_ns != 0uLL) {
+        if (!g_audio_next_group) {
+            g_audio_next_group = dispatch_group_create();
+            dispatch_group_enter(g_audio_next_group);
+        }
+        return g_audio_next_group;
+    }
+    if (!g_audio_cur_group) {
+        g_audio_cur_group = dispatch_group_create();
+        dispatch_group_enter(g_audio_cur_group);
+    }
+    return g_audio_cur_group;
 }
 
 static uint64_t audio_run_write(uint64_t (^op)(void)) {
@@ -368,7 +449,7 @@ static uint64_t audio_run_write(uint64_t (^op)(void)) {
 
         uint64_t ok = op();
         NSData *snap = audio_probe_snapshot();
-        bool changed = audio_publish_snapshot(snap, false, NULL);
+        bool changed = audio_publish_snapshot(snap, false, NULL, NULL);
 
         os_unfair_lock_lock(&g_audio_lock);
         g_audio_write_queued = false;
@@ -388,14 +469,22 @@ static uint64_t audio_run_write(uint64_t (^op)(void)) {
     return result;
 }
 
-uint64_t switchblade_mac_audio_read(uint8_t *buf, uint64_t cap) {
+static uint64_t audio_read_impl(uint8_t *buf, uint64_t cap, bool allow_wait) {
     if (!buf || cap == 0) return 0;
     uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     NSData *snap = nil;
     bool should_dispatch = false;
+    dispatch_group_t wait_group = nil;
     os_unfair_lock_lock(&g_audio_lock);
     snap = g_audio_cache;
-    should_dispatch = audio_schedule_refresh_locked(now_ns);
+    if (audio_cache_stale_locked(now_ns)) {
+        should_dispatch = audio_schedule_refresh_locked();
+        bool op_slow = g_audio_op_started_ns != 0uLL && now_ns >= g_audio_op_started_ns &&
+            (now_ns - g_audio_op_started_ns) >= AUDIO_READ_WAIT_NS;
+        if (allow_wait && !g_audio_stalled && !g_audio_write_queued && !g_audio_read_slow && !op_slow) {
+            wait_group = audio_wait_group_locked();
+        }
+    }
     os_unfair_lock_unlock(&g_audio_lock);
 
     if (should_dispatch) {
@@ -403,10 +492,30 @@ uint64_t switchblade_mac_audio_read(uint8_t *buf, uint64_t cap) {
             audio_run_refresh();
         });
     }
+    if (wait_group) {
+        long rc = dispatch_group_wait(wait_group, dispatch_time(DISPATCH_TIME_NOW, (int64_t)AUDIO_READ_WAIT_NS));
+        os_unfair_lock_lock(&g_audio_lock);
+        if (rc != 0 && (g_audio_cur_group == wait_group || g_audio_next_group == wait_group)) {
+            g_audio_read_slow = true;
+        }
+        snap = g_audio_cache;
+        os_unfair_lock_unlock(&g_audio_lock);
+    }
     if (!snap || snap.length == 0) return 0;
     size_t out_n = g2_utf8_floor_rows((const uint8_t *)snap.bytes, (size_t)snap.length, (size_t)cap, true);
     if (out_n > 0) memcpy(buf, snap.bytes, out_n);
     return (uint64_t)out_n;
+}
+
+uint64_t switchblade_mac_audio_read(uint8_t *buf, uint64_t cap) {
+    return audio_read_impl(buf, cap, true);
+}
+
+// Nonblocking read for passive background refreshes: returns the cached snapshot (keeping its
+// actual g_audio_cache_ns age) and schedules or coalesces a probe that posts
+// SWITCHBLADE_MENU_AUDIO_READY when the snapshot changes.
+uint64_t switchblade_mac_audio_read_passive(uint8_t *buf, uint64_t cap) {
+    return audio_read_impl(buf, cap, false);
 }
 
 uint64_t switchblade_mac_audio_set_default(uint64_t device_id, uint64_t is_input) {
@@ -414,7 +523,8 @@ uint64_t switchblade_mac_audio_set_default(uint64_t device_id, uint64_t is_input
     AudioObjectID dev = (AudioObjectID)device_id;
     bool input = is_input != 0;
     return audio_run_write(^uint64_t {
-        if (!audio_has_streams(dev, input ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput)) return 0;
+        AudioObjectPropertyScope scope = input ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput;
+        if (!audio_has_streams(dev, scope) || !audio_can_be_default(dev, scope)) return 0;
         if (!audio_seen_uid_matches(dev)) return 0;
         AudioObjectPropertyAddress a = audio_addr(
             input ? kAudioHardwarePropertyDefaultInputDevice : kAudioHardwarePropertyDefaultOutputDevice,
@@ -443,9 +553,9 @@ uint64_t switchblade_mac_audio_set_mute(uint64_t muted) {
         if (audio_set_mute_flag(dev, want_muted)) return 1uLL;
         if (want_muted) {
             Float32 cur = 0.0f;
-            if (audio_get_volume(dev, &cur) && cur > 0.01f) g_audio_pre_mute_vol = cur;
+            if (audio_get_volume(dev, &cur) && cur > 0.01f) audio_save_pre_mute(dev, cur);
             return audio_set_volume_scalar(dev, 0.0f) ? 1uLL : 0uLL;
         }
-        return audio_set_volume_scalar(dev, g_audio_pre_mute_vol > 0.01f ? g_audio_pre_mute_vol : 0.5f) ? 1uLL : 0uLL;
+        return audio_set_volume_scalar(dev, audio_load_pre_mute(dev)) ? 1uLL : 0uLL;
     });
 }

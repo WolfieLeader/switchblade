@@ -1,0 +1,36 @@
+/// Regression tests for Keep Awake native timer expiry synchronization.
+namespace switchblade
+
+test "Keep Awake syncs off on SystemWake after native expiry and clicking at expiry cannot toggle back on" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+
+            // SystemWake re-reads native keep_awake_status (false in AppTest) and clears stale ON state.
+            let st = sys_test_launcher(sys_test_catalog())
+            st.demo = false
+            st.headless = false
+            st.live.sys_cmds.keep_awake = true
+            app_sync_system_cmds(mut st)
+            app_set_query_plain(mut st, "keep awake")
+            app_refresh_results(mut st, mut vs, host)
+            assert st.rows[0].subtitle == "Your Mac stays awake when idle"
+
+            let wake = ui.HostEvent { kind: 9u32, a: MENU_SYSTEM_WAKE, ..host_event_zero() }
+            app_handle_menu(mut st, mut vs, host, wake, 1000)
+            assert !st.live.sys_cmds.keep_awake
+            assert st.rows[0].subtitle == "Your Mac can sleep when idle"
+
+            // Clicking Keep Awake right at expiry (UI still thinks ON, native already OFF) must stay OFF.
+            let st2 = sys_test_launcher(sys_test_catalog())
+            st2.demo = false
+            st2.headless = false
+            st2.live.sys_cmds.keep_awake = true
+            app_sync_system_cmds(mut st2)
+            app_run_system_action(mut st2, mut vs, host, SystemAction.KeepAwake, 2000)
+            assert !st2.live.sys_cmds.keep_awake
+            assert st2.overlay.toast == "Your Mac can sleep again"
+        }
+    }
+}

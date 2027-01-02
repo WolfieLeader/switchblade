@@ -43,15 +43,17 @@ void gui2_scripts_push_progress(NSString *tag, uint64_t mode_code, NSString *lin
 
 static bool script_is_runnable(const char *fs) {
     struct stat st;
-    return fs && stat(fs, &st) == 0 && S_ISREG(st.st_mode) && access(fs, X_OK) == 0;
+    return fs && stat(fs, &st) == 0 && S_ISREG(st.st_mode) && !g2_flags_dataless(st.st_flags) && access(fs, X_OK) == 0;
 }
 
 uint64_t switchblade_mac_scan_scripts(const uint8_t *dir, uint64_t dir_len, uint8_t *buf, uint64_t cap) {
     if (dir_len > SCRIPT_PATH_MAX || !buf || cap == 0) return 0;
     @autoreleasepool {
         NSString *d = g2_ns_from_utf8(dir, dir_len);
-        if (!d) return 0;
+        if (!d || g2_path_is_dataless(d.fileSystemRepresentation)) return 0;
+        G2DatalessGuard dl = g2_dataless_enter();
         NSArray<NSString *> *names = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:d error:nil];
+        g2_dataless_leave(dl);
         if (!names) return 0;
         NSCharacterSet *breaks = [NSCharacterSet newlineCharacterSet];
         uint64_t n = 0;
@@ -109,7 +111,14 @@ static NSDictionary<NSString *, NSString *> *subtask_build_env_from(
 }
 
 static NSDictionary<NSString *, NSString *> *subtask_build_env(NSDictionary<NSString *, NSString *> *extra_env) {
-    return subtask_build_env_from(NSProcessInfo.processInfo.environment, extra_env);
+    NSDictionary<NSString *, NSString *> *built =
+        subtask_build_env_from(NSProcessInfo.processInfo.environment, extra_env);
+    if (extra_env[@"PATH"] != nil) return built;
+    NSString *aug = ext_augmented_path_string();
+    if (aug.length == 0) return built;
+    NSMutableDictionary<NSString *, NSString *> *env = [built mutableCopy];
+    env[@"PATH"] = aug;
+    return env;
 }
 
 static NSString *subtask_resolve_cwd(NSString *cwd_str, NSString *fallback_cwd) {

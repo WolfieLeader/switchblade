@@ -11,6 +11,12 @@ priv const CLIP_LIST_TOP: f32 = 86.0
 /// Compact width of the Paste Stack / Clipboard header pill.
 priv const CLIP_STACK_W: f32 = 88.0
 
+/// Size metadata label for a text clip in Clipboard History.
+priv fn clip_size_label(line_count: u64, char_count: u64) -> str {
+    let chars = if char_count == 1 { "1 char" } else { "$char_count chars" }
+    if line_count > 1 { "$line_count lines · $chars" } else { chars }
+}
+
 /// The Clipboard view Paste Stack pill on the right spine.
 priv fn clip_stack_pill_rect() -> ui.Rect {
     header_pill_rect(CLIP_STACK_W)
@@ -68,16 +74,95 @@ priv fn hit_test_clip_row(px: f32, py: f32, scroll_y: f32, row_count: u64) -> Op
 
 
 
+priv const CLIP_HIDDEN_CACHE_CAP: u64 = 8
+
+/// One entry in `LauncherViewState.clip_hidden_cache`.
+@derive(Copy)
+pub struct ClipHiddenSlot {
+    pub valid: bool = false
+    pub hash: u64 = 0
+    pub len: u64 = 0
+    pub max_lines: u64 = 0
+    pub cols: u64 = 0
+    pub weight: u64 = 0
+    pub max_w_bits: u32 = 0
+    pub size_bits: u32 = 0
+    pub probe_bits: u32 = 0
+    pub hidden: u64 = 0
+}
+
+/// Fixed-size, zero-allocation FIFO cache of `clip_preview_hidden_lines_w` results across frames.
+/// Keyed by full-text `wyhash` + byte length, wrap parameters, and a `TextMeasure` probe width so
+/// font, scale, or `TextMeasure` layer changes cannot return a stale count.
+pub struct ClipHiddenCache {
+    pub slots: [ClipHiddenSlot; 8] = [ClipHiddenSlot {}; 8]
+    pub next: u64 = 0
+}
+
 /// Wrapped preview rows of `text` that fall below `max_lines`, wrapping each line at `cols` exactly
 /// as `clip_preview_lines` does (including continuation rows cut off inside a long line).
 priv fn clip_preview_hidden_lines(text: str, max_lines: u64, cols: u64) -> u64 {
     if text.len() == 0 { return 0 }
-    let body: str = if std.text.ends_with(text, "\n") { text[0..(text.len() - 1)].clone() } else { text.clone() }
+    let end_all: u64 = clip_preview_body_end(text)
     let total: u64 = 0
-    for piece in std.text.split(body, "\n") {
-        total = total + clip_wrapped_line_count(piece, cols)
+    let pos: u64 = 0
+    loop {
+        let nl: u64 = std.text.find_byte_in(text, pos, end_all, '\n')
+        total = total + clip_wrapped_line_count(text[pos..clip_trim_cr_end(text, pos, nl)], cols)
+        if nl >= end_all { break }
+        pos = nl + 1
     }
     if total > max_lines { total - max_lines } else { 0 }
+}
+
+/// Wrapped preview rows of `text` that fall below `max_lines`, matching `clip_preview_lines_w`
+/// (both `cols` scalars and `max_w` measured points at `(size, weight)`).
+priv fn clip_preview_hidden_lines_w(text: str, max_lines: u64, cols: u64, max_w: f32, size: f32, weight: u64) -> u64 needs { TextMeasure } {
+    if text.len() == 0 { return 0 }
+    let end_all: u64 = clip_preview_body_end(text)
+    let total: u64 = 0
+    let pos: u64 = 0
+    loop {
+        let nl: u64 = std.text.find_byte_in(text, pos, end_all, '\n')
+        total = total + clip_wrapped_line_count_w(text[pos..clip_trim_cr_end(text, pos, nl)], cols, max_w, size, weight)
+        if nl >= end_all { break }
+        pos = nl + 1
+    }
+    if total > max_lines { total - max_lines } else { 0 }
+}
+
+/// Cached `clip_preview_hidden_lines_w` backed by `vs.clip_hidden_cache`.
+priv fn clip_preview_hidden_lines_cached(
+    mut vs: LauncherViewState,
+    text: str,
+    max_lines: u64,
+    cols: u64,
+    max_w: f32,
+    size: f32,
+    weight: u64,
+) -> u64 needs { TextMeasure } {
+    let len: u64 = text.len()
+    if len == 0 { return 0 }
+    let bytes: [u8] = text
+    let hash: u64 = std.hash.wyhash(bytes, 0)
+    let max_w_bits: u32 = max_w.to_bits()
+    let size_bits: u32 = size.to_bits()
+    let probe_bits: u32 = view_text_w("Wiii", size, weight).to_bits()
+    for i: u64 in 0..CLIP_HIDDEN_CACHE_CAP {
+        let s = vs.clip_hidden_cache.slots[i]
+        if s.valid && s.hash == hash && s.len == len && s.max_lines == max_lines
+            && s.cols == cols && s.weight == weight && s.max_w_bits == max_w_bits
+            && s.size_bits == size_bits && s.probe_bits == probe_bits {
+            return s.hidden
+        }
+    }
+    let hidden: u64 = clip_preview_hidden_lines_w(text, max_lines, cols, max_w, size, weight)
+    let idx: u64 = vs.clip_hidden_cache.next % CLIP_HIDDEN_CACHE_CAP
+    vs.clip_hidden_cache.slots[idx] = ClipHiddenSlot {
+        valid: true, hash, len, max_lines, cols, weight, max_w_bits, size_bits, probe_bits, hidden,
+    }
+    vs.clip_hidden_cache.next = (idx + 1) % CLIP_HIDDEN_CACHE_CAP
+    hidden
 }
 
 priv fn clip_query_empty_state(query: str) -> EmptyState {
@@ -94,9 +179,33 @@ priv fn clip_query_empty_state(query: str) -> EmptyState {
 }
 
 /// The Clipboard split-pane preview card rect: leaves room below image thumbnails for Vision OCR text.
+@budget(max_heap_allocs: 0)
 priv fn clip_preview_card_rect(is_image: bool) -> ui.Rect {
-    let h: f32 = if is_image { 192.0 } else { 216.0 }
+    let h: f32 = if is_image { 192.0 } else { LC_CARD_H }
     ui.Rect { x: SPLIT_DETAIL_X, y: CLIP_LIST_TOP, w: SPLIT_DETAIL_W, h }
+}
+
+/// The Clipboard split-pane preview card rect for `clip`, shrinking body-less video link cards.
+@budget(max_heap_allocs: 0)
+priv fn clip_preview_card_rect_for(clip: ClipEntry) -> ui.Rect {
+    let show_img = (clip.kind is ClipKind.Image) || clip_has_path_image(clip)
+    if !show_img && (clip.kind is ClipKind.Link) {
+        let h = lc_card_height(clip_link_meta_or(clip, CLIP_NO_LINK_META))
+        return ui.Rect { x: SPLIT_DETAIL_X, y: CLIP_LIST_TOP, w: SPLIT_DETAIL_W, h }
+    }
+    clip_preview_card_rect(show_img)
+}
+
+/// Thumbnail request matching the Clipboard list row miniature emitted by `vm_emit_clip_list_row`.
+@budget(max_heap_allocs: 0)
+priv fn clip_row_thumb_req() -> ThumbReq {
+    thumb_req_for_pt(ICON_IMAGE_FILE, row_icon_rect(0.0), RADIUS_ICON)
+}
+
+/// Thumbnail request matching the selected Clipboard preview emitted by `vm_emit_clip_preview_pane`.
+@budget(max_heap_allocs: 0)
+priv fn clip_preview_thumb_req() -> ThumbReq {
+    thumb_req_for_pt(ICON_IMAGE_FILE, clip_preview_card_rect(true), RADIUS_INNER)
 }
 
 priv fn vm_emit_syntax_line(
@@ -110,9 +219,9 @@ priv fn vm_emit_syntax_line(
 ) needs { TextMeasure } {
     for sp in cl.spans {
         if sp.end > sp.start && !syntax_is_blank_slice(cl.text, sp.start, sp.end) {
-            let prefix_w: f32 = if sp.start == 0 { 0.0 } else { view_text_w(cl.text[0..sp.start].clone(), fsz, 4) }
+            let prefix_w: f32 = if sp.start == 0 { 0.0 } else { view_text_w(cl.text[0..sp.start], fsz, 4) }
             let sx: f32 = x0 + prefix_w
-            let seg: str = cl.text[sp.start..sp.end].clone()
+            let seg = cl.text[sp.start..sp.end]
             let seg_w: f32 = view_text_w(seg, fsz, 4)
             let rem_w: f32 = text_right - sx
             let box_w = std.num.max(rem_w, seg_w + 4.0)
@@ -121,21 +230,24 @@ priv fn vm_emit_syntax_line(
     }
 }
 
-priv fn vm_emit_clip_preview_pane(mut vs: LauncherViewState, clip: ClipEntry, headless: bool, now_s: i64, full_clip: ui.Rect) needs { TextMeasure } {
+priv fn vm_emit_clip_preview_pane(mut vs: LauncherViewState, clip: ClipEntry, allow_favicons: bool, encrypted: bool, now_s: i64, full_clip: ui.Rect) needs { TextMeasure } {
     let is_img = clip.kind is ClipKind.Image
-    let card_r = clip_preview_card_rect(is_img)
+    let is_path_img = clip_has_path_image(clip)
+    let show_img = is_img || is_path_img
+    let card_r = clip_preview_card_rect_for(clip)
     let px = card_r.x
     let pw = card_r.w
-    if is_img {
+    if show_img {
         let dark_w: u8 = if vs.th.mode is Theme.Dark { 1 } else { 0 }
-        view_emit_icon(mut vs, card_r, full_clip, clip.image_path, ICON_IMAGE_FILE, dark_w, RADIUS_INNER, IconTint.Native)
+        let img_src = if is_img { clip.image_path.clone() } else { clip.preview_image_path.clone() }
+        view_emit_icon(mut vs, card_r, full_clip, img_src, ICON_IMAGE_FILE, dark_w, RADIUS_INNER, IconTint.Native)
     } else {
         view_fill(mut vs, card_r, full_clip, RADIUS_INNER, view_glass_themed(vs.th, GlassTone.Card))
     }
-    if is_img {
+    if show_img {
         ()
     } else if clip.kind is ClipKind.Link {
-        vm_emit_link_card(mut vs, clip, headless, card_r)
+        vm_emit_link_card(mut vs, clip, allow_favicons, card_r)
     } else if clip.kind is ClipKind.Color && eval_color(clip.text) is .Some(col) {
         let sw = card_r.inset_xy(14.0, 12.0).with_h(84.0)
         let text_r = card_r.inset_xy(14.0, 0.0)
@@ -158,7 +270,7 @@ priv fn vm_emit_clip_preview_pane(mut vs: LauncherViewState, clip: ClipEntry, he
             }
             ly = ly + 18.0
         }
-        view_emit_split_more_lines(mut vs, card_r, clip.text, code_lines.len(), 10, cols)
+        view_emit_split_more_lines(mut vs, card_r, clip.text, code_lines.len(), 10, cols, text_right - x0, fsz, 4)
     } else {
         let cols: u64 = 52
         let text_w: f32 = pw - 24.0
@@ -170,10 +282,10 @@ priv fn vm_emit_clip_preview_pane(mut vs: LauncherViewState, clip: ClipEntry, he
             }
             ly = ly + 18.0
         }
-        view_emit_split_more_lines(mut vs, card_r, clip.text, lines.len(), 10, cols)
+        view_emit_split_more_lines(mut vs, card_r, clip.text, lines.len(), 10, cols, text_w, TYPE_UI, 0)
     }
-    let step_y: f32 = if is_img { 19.0 } else { 20.0 }
-    let next_y: f32 = card_r.bottom() + (if is_img { 12.0 } else { 14.0 })
+    let step_y: f32 = if show_img { 19.0 } else { 20.0 }
+    let next_y: f32 = card_r.bottom() + (if show_img { 12.0 } else { 14.0 })
     if clip.src_name.len() > 0 {
         vm_emit_clip_meta_row(mut vs, next_y, "From", clip.src_name, full_clip)
         next_y = next_y + step_y
@@ -187,7 +299,7 @@ priv fn vm_emit_clip_preview_pane(mut vs: LauncherViewState, clip: ClipEntry, he
             vm_emit_clip_meta_row(mut vs, next_y, "Status", "Pinned", full_clip)
             next_y = next_y + step_y
         }
-        if !clip.ocr_done && next_y + 17.0 <= LIST_BOTTOM {
+        if !clip.ocr_done && !encrypted && next_y + 17.0 <= LIST_BOTTOM {
             vm_emit_clip_meta_row(mut vs, next_y, "Text", "Scanning…", full_clip)
         } else if clip.ocr_text.len() > 0 && next_y + 17.0 <= LIST_BOTTOM {
             let ocr_lines = clip_preview_lines_w(clip.ocr_text, 3, 46, SPLIT_DETAIL_W, TYPE_MICRO, 0)
@@ -208,16 +320,20 @@ priv fn vm_emit_clip_preview_pane(mut vs: LauncherViewState, clip: ClipEntry, he
         }
     } else {
         if clip.kind is ClipKind.Link {
-            if clip.link_meta.domain.len() > 0 {
-                vm_emit_clip_meta_row(mut vs, next_y, "Host", clip.link_meta.domain, full_clip)
+            if clip_link_domain(clip).len() > 0 {
+                vm_emit_clip_meta_row(mut vs, next_y, "Host", clip_link_domain(clip), full_clip)
                 next_y = next_y + 20.0
             }
         } else {
-            let size_val = if clip.line_count > 1 { "${clip.line_count} lines · ${clip.char_count} chars" } else { "${clip.char_count} chars" }
             vm_emit_clip_meta_row(mut vs, next_y, "Type", clip_type_label(clip), full_clip)
-            next_y = next_y + 20.0
-            vm_emit_clip_meta_row(mut vs, next_y, "Size", size_val, full_clip)
-            next_y = next_y + 20.0
+            next_y = next_y + step_y
+            if is_path_img {
+                let shown_path = view_fit_text(std.text.trim(clip.text), SPLIT_DETAIL_W - 108.0, TYPE_MICRO, 0)
+                vm_emit_clip_meta_row(mut vs, next_y, "Path", shown_path, full_clip)
+            } else {
+                vm_emit_clip_meta_row(mut vs, next_y, "Size", clip_size_label(clip.line_count, clip.char_count), full_clip)
+            }
+            next_y = next_y + step_y
         }
         vm_emit_clip_meta_row(mut vs, next_y, "Copied", clip_relative_time(clip.copied_at_s, now_s), full_clip)
         next_y = next_y + 20.0
@@ -234,12 +350,12 @@ priv fn vm_emit_clip_list_row(
     clip: ClipEntry,
     ry: f32,
     is_sel: bool,
-    headless: bool,
+    allow_favicons: bool,
     list_clip: ui.Rect,
 ) needs { TextMeasure } {
     let spos = clip_stack_pos(history, clip.id)
-    if clip.kind is ClipKind.Link && clip.link_meta.title.len() > 0 {
-        vm_emit_clip_link_row(mut vs, clip, ClipLinkRowOptions { ry, selected: is_sel, stack_pos: spos, headless }, list_clip)
+    if clip.kind is ClipKind.Link && clip_link_title(clip).len() > 0 {
+        vm_emit_clip_link_row(mut vs, clip, ClipLinkRowOptions { ry, selected: is_sel, stack_pos: spos, allow_favicon: allow_favicons }, list_clip)
         return ()
     }
     let icon_r = row_icon_rect(ry)
@@ -250,9 +366,10 @@ priv fn vm_emit_clip_list_row(
         let sb = ((sw >> 8) & 255).to_u8()
         let sa = (sw & 255).to_u8()
         view_box(mut vs, icon_r, list_clip, RADIUS_ICON, RULE_W, color_from_srgb_u8(sr, sg, sb, sa.to_f32() / 255.0), view_glass_themed(vs.th, GlassTone.ControlLitRim))
-    } else if clip.kind is ClipKind.Image && clip.image_path.len() > 0 {
+    } else if (clip.kind is ClipKind.Image && clip.image_path.len() > 0) || clip_has_path_image(clip) {
+        let thumb_src = if clip.kind is ClipKind.Image { clip.image_path.clone() } else { clip.preview_image_path.clone() }
         view_fill(mut vs, icon_r, list_clip, RADIUS_ICON, view_glass_themed(vs.th, if is_sel { GlassTone.CardActive } else { GlassTone.Card }))
-        view_emit_icon(mut vs, icon_r, list_clip, clip.image_path, ICON_IMAGE_FILE, 0, RADIUS_ICON, IconTint.Native)
+        view_emit_icon(mut vs, icon_r, list_clip, thumb_src, ICON_IMAGE_FILE, 0, RADIUS_ICON, IconTint.Native)
     } else {
         let app_path = if !clip.pinned { clip_source_app_path(cat, clip.src_bundle) } else { "" }
         if app_path.len() > 0 {
@@ -301,7 +418,7 @@ priv fn vm_emit_clip_flip_frame(
     selected: u64,
     glass: GlassConfig,
     actions_open: bool,
-    headless: bool,
+    allow_favicons: bool,
     full_clip: ui.Rect,
 ) needs { TextMeasure } {
     view_emit_split_divider(mut vs, lv.top, full_clip)
@@ -316,7 +433,7 @@ priv fn vm_emit_clip_flip_frame(
         if row_i != hero && ry + ROW_H > list_clip.y && ry < list_clip.bottom() {
             let is_sel = row_i == selected
             view_emit_row_frame(mut vs, glass, ry, list_clip, row: row_i, selected: is_sel, actions_open: actions_open, w: SPLIT_ROW_W)
-            vm_emit_clip_list_row(mut vs, history, cat, history.items[clip_indices[row_i]], ry, is_sel, headless, list_clip)
+            vm_emit_clip_list_row(mut vs, history, cat, history.items[clip_indices[row_i]], ry, is_sel, allow_favicons, list_clip)
         }
     }
     if hero < cnt {
@@ -329,7 +446,7 @@ priv fn vm_emit_clip_flip_frame(
             let q0 = vs.buffers.quads.len()
             let r0 = vs.buffers.runs.len()
             let i0 = vs.icons.len()
-            vm_emit_clip_list_row(mut vs, history, cat, history.items[clip_indices[hero]], hy, hero_sel, headless, list_clip)
+            vm_emit_clip_list_row(mut vs, history, cat, history.items[clip_indices[hero]], hy, hero_sel, allow_favicons, list_clip)
             view_promote_overlay_since(mut vs, q0, r0, i0)
         }
     }
@@ -344,6 +461,7 @@ priv fn render_clipboard_view(
     cat: CatalogIndex,
     clip_indices: Vec<u64>,
     options: FrameOptions,
+    allow_favicons: bool,
     query: str,
     query_w_pt: f32,
     selected: u64,
@@ -382,8 +500,12 @@ priv fn render_clipboard_view(
     view_ink_text(mut vs, ui.Rect { x: PANEL_W - SPINE_X - 140.0, y: CLIP_CHIP_Y + 2.0, w: 140.0, h: 18.0 }, full_clip, cnt_lbl, TYPE_MICRO, 0, 2, Ink.Faint, State.Rest)
 
     if cnt == 0 {
-        let es = if query.len() > 0 {
+        let es = if history.locked_reason.len() > 0 {
+            EmptyState { symbol: "lock.fill", headline: "Clipboard History is locked", message: history.locked_reason.clone() }
+        } else if query.len() > 0 {
             clip_query_empty_state(query)
+        } else if clip_filter == ClipFilter.Pinned {
+            EmptyState { symbol: "pin", headline: "No pinned clips", message: "Press ${options.platform.mod_symbol()}P on a clip to pin it here" }
         } else if clip_filter != ClipFilter.All {
             EmptyState { symbol: "doc.on.clipboard", headline: "No clips in this filter", message: "Copy text, links, code, or images to build history" }
         } else if rec_on {
@@ -394,25 +516,28 @@ priv fn render_clipboard_view(
         view_emit_empty_state(mut vs, es, full_clip)
     } else {
         let lv = clip_list_viewport(cnt)
+        let show_favicons = allow_favicons && !options.headless
         if flip_moving {
-            vm_emit_clip_flip_frame(mut vs, history, cat, clip_indices, lv, scroll_y, flip_f, selected, glass, actions.open, options.headless, full_clip)
+            vm_emit_clip_flip_frame(mut vs, history, cat, clip_indices, lv, scroll_y, flip_f, selected, glass, actions.open, show_favicons, full_clip)
         } else {
             view_emit_split_frame(
                 mut vs, lv, scroll_y, selected, glass, actions.open, full_clip,
                 |mut rvs: LauncherViewState, row_i: u64, ry: f32, is_sel: bool, list_clip: ui.Rect| -> () {
-                    vm_emit_clip_list_row(mut rvs, history, cat, history.items[clip_indices[row_i]], ry, is_sel, options.headless, list_clip)
+                    vm_emit_clip_list_row(mut rvs, history, cat, history.items[clip_indices[row_i]], ry, is_sel, show_favicons, list_clip)
                 },
             )
         }
         if selected < cnt {
-            vm_emit_clip_preview_pane(mut vs, history.items[clip_indices[selected]], options.headless, now_s, full_clip)
+            vm_emit_clip_preview_pane(mut vs, history.items[clip_indices[selected]], show_favicons, history.encrypted_on_disk, now_s, full_clip)
         }
     }
     let sel_is_img = selected < cnt && (history.items[clip_indices[selected]].kind is ClipKind.Image)
     let enter_lbl = if history.enter_action is ClipEnterAction.Copy { "Copy" } else { "Paste" }
     let paste_hint = FooterHint { label: enter_lbl, keys: ["↵"], primary: true }
     let copy_hint = FooterHint { label: "Copy", keys: ["⌘", "C"] }
-    let hints: Vec<FooterHint> = if stack_n > 0 {
+    let hints: Vec<FooterHint> = if options.confirm_clear_clips && toast.len() > 0 {
+        [FooterHint { label: "Cancel", keys: ["⎋"] }, FooterHint { label: "Clear", keys: ["↵"], primary: true }]
+    } else if stack_n > 0 {
         let out: Vec<FooterHint> = [FooterHint { label: "Paste Next", keys: ["⇧", "↵"], primary: true }, FooterHint { label: "Deck", keys: ["⌘", "D"] }]
         if cnt > 0 { out.push(FooterHint { label: "Stack", keys: ["⌥", "↵"] }) }
         out.push(footer_actions_hint())
