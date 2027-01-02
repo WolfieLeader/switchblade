@@ -231,5 +231,11 @@ test "PastePlain Return pastes text as plain text and falls back to normal Paste
         let vs_txt = LauncherViewState.new()
         let _ = render_clipboard_view(mut vs_txt, h, CatalogIndex.new(), [0, 1], options, false, "", 0.0, 1, 0.0, GlassConfig {}, ActionsMenuState {}, "", CR_NOW + 20, 0, full)
         assert cf_has_footer_hint(vs_txt, "Paste Plain")
+
+        let img_acts = build_clipboard_actions_full_for(h.items[0], 0, Platform.MacOS, ClipEnterAction.PastePlain)
+        assert img_acts[0].kind is RowActionKind.PasteClip && img_acts[0].shortcut == "↵"
+        let txt_acts = build_clipboard_actions_full_for(h.items[1], 0, Platform.MacOS, ClipEnterAction.PastePlain)
+        assert txt_acts[0].kind is RowActionKind.PastePlainClip && txt_acts[0].shortcut == "↵"
+        assert txt_acts.any(|a: RowAction| -> bool { a.kind is RowActionKind.PasteClip })
     }
 }

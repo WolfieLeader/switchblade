@@ -157,6 +157,16 @@ priv fn build_clipboard_actions_full_for(entry: ClipEntry, stack_len: u64, platf
         out[0] = act_make(RowActionKind.CopyResult, "Copy to Clipboard", "doc.on.doc", "↵")
         out[1] = act_make(RowActionKind.PasteClip, "Paste", "doc.on.clipboard", "")
         clip_bind_entry_actions(mut out, entry.id)
+    } else if enter_action is ClipEnterAction.PastePlain && !(entry.kind is ClipKind.Image) && out.len() >= 2 {
+        out[0] = RowAction { keywords: "plain text unformatted no formatting rich", ..act_make(RowActionKind.PastePlainClip, "Paste as Plain Text", "doc.plaintext", "↵") }
+        for i: u64 in 1..out.len() {
+            if out[i].kind is RowActionKind.PastePlainClip {
+                let div = out[i].divider_before
+                out[i] = RowAction { divider_before: div, ..act_make(RowActionKind.PasteClip, "Paste", "doc.on.clipboard", "") }
+                break
+            }
+        }
+        clip_bind_entry_actions(mut out, entry.id)
     }
     if !platform.is_macos() {
         let sc = clip_clear_unpinned_shortcut(platform)
