@@ -163,6 +163,8 @@ bool switchblade_desktop_is_headless(void) {
 bool switchblade_session_on_console(void) { return g_fake_on_console; }
 uint64_t switchblade_desktop_live_host(uint64_t host) { return host ? host : 99uLL; }
 void ax_init_global_timeout(void) {}
+void switchblade_mac_tweaks_on_keep_awake(bool active) { (void)active; }
+uint64_t switchblade_mac_tweaks_toggle_hud(void) { return 0uLL; }
 void *blood_mac_nswindow(uint64_t host) { (void)host; return NULL; }
 uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b) {
     (void)host; (void)mods;
