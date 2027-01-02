@@ -11,6 +11,8 @@
 #define _GNU_SOURCE
 #include "os_linux_internal.h"
 #include "os_linux_paste.h"
+#define SB_CLIP_FILE_PURE_ONLY
+#include "os_linux_clip_file.h"
 
 #define CHECK(cond) do { \
     if (!(cond)) { \
@@ -21,14 +23,15 @@
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_cv = PTHREAD_COND_INITIALIZER;
-static int             g_paste_events = 0;
+static int             g_paste_events = 0, g_ctx_events = 0;
 static int32_t         g_last_paste_val = 0;
 static bool            g_headless = false;
 
-static bool g_active_ok = false;
-static char g_active_id[128] = { 0 };
-static char g_active_name[128] = { 0 };
-static int  g_self_first_count = 0;
+static bool     g_active_ok = false;
+static char     g_active_id[128] = { 0 };
+static char     g_active_name[128] = { 0 };
+static uint64_t g_active_pid = 0, g_active_win = 0;
+static int      g_self_first_count = 0;
 
 // Minimal stubs for shell/wm/http symbols referenced by os_linux.c and os_linux_clip.c.
 bool gui2_linux_shell_is_headless(uint64_t host) { (void)host; return g_headless; }
@@ -37,10 +40,10 @@ uint64_t gui2_linux_shell_set_panel_height(uint64_t h, uint64_t pt, bool s) {
 }
 void gui2_linux_shell_post_menu(uint64_t host, int32_t menu_id, int32_t val) {
     (void)host;
-    if (menu_id == SWITCHBLADE_MENU_PASTE_DISPATCHED) {
+    if (menu_id == SWITCHBLADE_MENU_PASTE_DISPATCHED || menu_id == GUI2_MENU_CONTEXT_READY) {
         pthread_mutex_lock(&g_mu);
-        g_last_paste_val = val;
-        g_paste_events++;
+        if (menu_id == SWITCHBLADE_MENU_PASTE_DISPATCHED) { g_last_paste_val = val; g_paste_events++; }
+        else { g_ctx_events++; }
         pthread_cond_broadcast(&g_cv);
         pthread_mutex_unlock(&g_mu);
     }
@@ -71,6 +74,7 @@ bool os_lin_active_app(char *id_out, size_t id_sz, char *name_out, size_t name_s
 static void set_active_app(const char *id, const char *name, int self_first) {
     pthread_mutex_lock(&g_mu);
     g_self_first_count = self_first;
+    g_active_pid = 0; g_active_win = 0;
     if (id) {
         g_active_ok = true;
         snprintf(g_active_id, sizeof(g_active_id), "%s", id);
@@ -725,6 +729,10 @@ static void test_cosmic_paste_tool_selection(const char *root) {
     printf("PASS test_cosmic_paste_tool_selection\n");
 }
 
+#include "clip_paste_xterm_test_cases.h"
+#include "clip_paste_cosmic_test_cases.h"
+#include "clip_paste_ai_pin_test_cases.h"
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     // Isolate paste-tool selection from the caller's desktop session.
@@ -742,8 +750,32 @@ int main(void) {
     test_paste_waits_for_focus_delay(root);
     test_failing_and_timeout_wl_copy_fail_closed(root);
     test_e2e_terminal_chords(root);
+    test_primary_paste_terminals(root);
+    // #1380: X11 Copy File payloads and TARGETS cover Thunar, Nemo (GNOME), and Caja (MATE).
+    {
+        char uri[256], cp[256];
+        size_t ul = 0, cl = 0, bl = 0;
+        CHECK(os_lin_build_file_clip_payloads("/tmp/my report #1.pdf", uri, sizeof(uri), &ul, cp, sizeof(cp), &cl));
+        CHECK(strcmp(uri, "file:///tmp/my%20report%20%231.pdf\r\n") == 0 && ul == strlen(uri));
+        CHECK(strcmp(cp, "copy\nfile:///tmp/my%20report%20%231.pdf") == 0 && cl == strlen(cp));
+        CHECK(!os_lin_build_file_clip_payloads("relative.pdf", uri, sizeof(uri), &ul, cp, sizeof(cp), &cl));
+        OsLinX11FileJob j = { .a_targets = 1, .a_timestamp = 2, .a_uri_list = 3,
+                              .a_gnome_files = 4, .a_mate_files = 5,
+                              .uri_list = uri, .uri_len = ul, .copied = cp, .copied_len = cl };
+        xcb_atom_t tgts[5] = { 0 };
+        uint32_t tn = 0;
+        const char *bp = NULL;
+        CHECK(os_lin_x11_file_select_reply(&j, 1, tgts, &tn, &bp, &bl) == OS_LIN_FILE_REPLY_TARGETS && tn == 5u);
+        CHECK(os_lin_x11_file_select_reply(&j, 2, tgts, &tn, &bp, &bl) == OS_LIN_FILE_REPLY_TIMESTAMP);
+        CHECK(os_lin_x11_file_select_reply(&j, 3, tgts, &tn, &bp, &bl) == OS_LIN_FILE_REPLY_BYTES && bp == uri && bl == ul);
+        CHECK(os_lin_x11_file_select_reply(&j, 4, tgts, &tn, &bp, &bl) == OS_LIN_FILE_REPLY_BYTES && bp == cp && bl == cl);
+        CHECK(os_lin_x11_file_select_reply(&j, 5, tgts, &tn, &bp, &bl) == OS_LIN_FILE_REPLY_BYTES && bp == cp && bl == cl);
+        CHECK(os_lin_x11_file_select_reply(&j, 99, tgts, &tn, &bp, &bl) == OS_LIN_FILE_REPLY_NONE);
+    }
     test_paste_back_file_uri_and_fail_closed(root);
     test_cosmic_paste_tool_selection(root);
+    test_cosmic_focus_wait_and_chords(root);
+    test_ai_pin_target_and_paste_back(root);
 
     char cmd[128];
     snprintf(cmd, sizeof(cmd), "/bin/rm -rf '%s'", root);

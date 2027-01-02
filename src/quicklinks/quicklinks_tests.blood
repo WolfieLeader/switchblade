@@ -352,7 +352,7 @@ test "QuicklinkEditorState handles inline field cycling, typing, backspace, and 
     assert ed.keyword == "lin"
     QuicklinkEditorState.step_field(mut ed, false)
     assert ed.active_field == QuicklinkField.Name
-    QuicklinkEditorState.backspace(mut ed, KeyMods {})
+    QuicklinkEditorState.backspace(mut ed, KeyMods {}, Platform.MacOS)
     assert ed.name == "Issue"
     QuicklinkEditorState.step_field(mut ed, false)
     assert ed.active_field == QuicklinkField.Url
@@ -458,5 +458,291 @@ test "quicklinks_normalize_url prefixes bare host:port without breaking numeric 
     for bad in ["javascript:0", "javascript:1", "data:123", "file:123", "http:80", "https:443", "C:1234", "10:30"] {
         assert quicklinks_normalize_url(bad) == bad
         assert quicklink_validate(QuicklinkInput { keyword: "bad", name: "Bad", url: bad.clone(), symbol: "link", app: "" }) == QUICKLINK_INVALID_TARGET_ERR
+    }
+}
+
+test "quicklinks_normalize_url prefixes bare hosts with named argument fields" {
+    for raw in [
+        "example.com/search?q={argument name=\"Term\"}",
+        "localhost:3000/items/{argument name=\"ID\"}",
+        "example.com/search?q={argument name=\"a://b\"}",
+        "example.com/search?q={query}",
+        "localhost:3000/items/{query}",
+    ] {
+        let (saved, err) = quicklinks_upsert([], "", QuicklinkInput { keyword: "zz", name: "Test", url: raw.clone(), symbol: "globe", app: "" })
+        assert err == "" && saved.len() == 1 && saved[0].url == "https://$raw"
+    }
+    let full = "https://example.com/search?q={argument name=\"Term\"}"
+    assert quicklinks_normalize_url(full) == full
+
+    // Spaces outside a field, unclosed fields, and scheme placeholders stay refused.
+    for bad in [
+        "example.com/search?q={argument name=\"Term\"} extra",
+        "example.com/search?q={argument name=\"Term\"",
+        "{argument name=\"s\"}://example.com",
+    ] {
+        assert quicklinks_normalize_url(bad) == bad
+        assert quicklink_validate(QuicklinkInput { keyword: "zz", name: "Bad", url: bad.clone(), symbol: "globe", app: "" }) == QUICKLINK_INVALID_TARGET_ERR
+    }
+}
+
+test "quicklinks_normalize_url prefixes bare hosts containing a URL in path, query, or fragment" {
+    for raw in [
+        "web.archive.org/web/https://example.com/",
+        "validator.w3.org/nu/?doc=https://{query}",
+        "example.com?url=https://other.example",
+        "example.com#https://other.example",
+        "localhost:3000/proxy/https://example.com",
+        "web.archive.org/web/https://{argument name=\"URL\"}",
+    ] {
+        let (saved, err) = quicklinks_upsert([], "", QuicklinkInput { keyword: "zz", name: "Test", url: raw.clone(), symbol: "globe", app: "" })
+        assert err == "" && saved.len() == 1 && saved[0].url == "https://$raw"
+    }
+    assert quicklink_host("web.archive.org/web/https://example.com/") == "web.archive.org"
+
+    // Explicit allowed schemes remain untouched.
+    for keep in ["obsidian://open", "obsidian://open?url=https://example.com", "https://web.archive.org/web/https://example.com/"] {
+        assert quicklinks_normalize_url(keep) == keep
+    }
+
+    // Blocked schemes, malformed leading schemes, and non-host prefixes stay refused.
+    for bad in [
+        "javascript://example.com/",
+        "file:///etc/passwd",
+        "data:text/plain,https://example.com",
+        "jnlp://example.com/app.jnlp",
+        "switchblade://open?url=https://example.com",
+        "123://example.com",
+        "://example.com",
+        "notahost/https://example.com",
+    ] {
+        assert quicklinks_normalize_url(bad) == bad
+        assert quicklink_validate(QuicklinkInput { keyword: "zz", name: "Bad", url: bad.clone(), symbol: "globe", app: "" }) == QUICKLINK_INVALID_TARGET_ERR
+    }
+}
+
+test "quicklink custom action label replaces Search wording, round-trips TSV, and edits cleanly (#1095)" {
+    let raw = "t3\tNew T3 Code Thread\tt3code://new?prompt={query}\tbubble.left\t\tNew T3 Code Thread\nask\tAsk Docs\thttps://docs.example.com/?q={query}\tbook\tSafari\tAsk about {query}\nleg\tLegacy\thttps://legacy.example.com/?q={query}\tglobe\n"
+    let links = merge_quicklinks_tsv(raw)
+    let t3_i = quicklink_find_idx(links, "t3") ?? 0
+    let ask_i = quicklink_find_idx(links, "ask") ?? 0
+    let leg_i = quicklink_find_idx(links, "leg") ?? 0
+    assert links[t3_i].app == "" && links[t3_i].label == "New T3 Code Thread"
+    assert links[ask_i].app == "Safari" && links[ask_i].label == "Ask about {query}"
+    assert links[leg_i].app == "" && links[leg_i].label == ""
+
+    // Blank query keeps the bare name; non-empty uses the custom label or {query} template.
+    assert quicklink_search_title(links[t3_i], "   ") == "New T3 Code Thread"
+    assert quicklink_search_title(links[t3_i], "Explain recursion") == "New T3 Code Thread \"Explain recursion\""
+    assert quicklink_search_title(links[ask_i], "  borrowing ") == "Ask about borrowing"
+    assert quicklink_search_title(links[leg_i], "borrowing") == "Search Legacy for \"borrowing\""
+
+    // Both prefix match and fallback match use the custom label; fallback shows Quicklink, not Search Web.
+    assert match_quicklink_prefix(links, "t3 Explain recursion") is .Some(pm) && pm.title == "New T3 Code Thread \"Explain recursion\"" && pm.custom_label
+    let fb = quicklink_fallback_match(links, "t3", "Explain recursion")
+    assert fb is .Some(fm) && fm.title == "New T3 Code Thread \"Explain recursion\"" && row_from_quicklink_match(fm, 1).kind_label == "Quicklink"
+    let fb_leg = quicklink_fallback_match(links, "leg", "Explain recursion")
+    assert fb_leg is .Some(lm) && lm.title == "Search Legacy for \"Explain recursion\"" && row_from_quicklink_match(lm, 1).kind_label == "Search Web"
+
+    // TSV encoding omits the 6th column when empty and preserves an empty app column when label is set.
+    let enc = quicklinks_encode_tsv(links)
+    assert enc.contains("t3\tNew T3 Code Thread\tt3code://new?prompt={query}\tbubble.left\t\tNew T3 Code Thread\n")
+    assert enc.contains("ask\tAsk Docs\thttps://docs.example.com/?q={query}\tbook\tSafari\tAsk about {query}\n")
+    assert enc.contains("leg\tLegacy\thttps://legacy.example.com/?q={query}\tglobe\n")
+    assert merge_quicklinks_tsv(enc) == links
+
+    // Label-only edit updates quicklinks_changed_tsv and summon_quicklinks_hash.
+    let (edited, err) = quicklinks_upsert(links, "t3", QuicklinkInput { keyword: "t3", name: "New T3 Code Thread", url: "t3code://new?prompt={query}", symbol: "bubble.left", app: "", label: "Draft\tThread" })
+    assert err == ""
+    assert summon_quicklinks_hash(edited) != summon_quicklinks_hash(links)
+    let patched = quicklinks_changed_tsv(raw, links, edited)
+    let reloaded = merge_quicklinks_tsv(patched)
+    assert reloaded == edited
+    let rt3 = quicklink_find_idx(reloaded, "t3") ?? 0
+    assert reloaded[rt3].label == "Draft Thread"
+
+    // Editor loads, hit-tests, edits, and saves the Action Label field.
+    let lr = ql_editor_field_rect(QuicklinkField.Label)
+    assert hit_test_ql_editor_field(lr.x + 4.0, lr.y + 4.0) is .Some(QuicklinkField.Label)
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Quicklinks, true)
+        st.catalog.quicklinks = links.clone()
+        QuicklinkEditorState.open_edit(mut st.overlay.ql_editor, links[t3_i])
+        assert st.overlay.ql_editor.label == "New T3 Code Thread"
+        QuicklinkEditorState.focus_field(mut st.overlay.ql_editor, QuicklinkField.Label)
+        QuicklinkEditorState.select_all(mut st.overlay.ql_editor)
+        QuicklinkEditorState.insert_text(mut st.overlay.ql_editor, "Start Thread")
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 100)
+        assert !st.overlay.ql_editor.editing
+        let si = quicklink_find_idx(st.catalog.quicklinks, "t3") ?? 0
+        assert st.catalog.quicklinks[si].label == "Start Thread"
+    }
+}
+
+test "quicklink editor selection highlight uses custom theme selection color" {
+    let st = test_launcher(ViewMode.Quicklinks, true)
+    st.visible = true
+    st.panel.custom_theme = parse_theme_toml("selection = \"#ff0000\"\naccent = \"#00ff00\"\n")
+    QuicklinkEditorState.open_new(mut st.overlay.ql_editor)
+    st.overlay.ql_editor.name = "Docs"
+    QuicklinkEditorState.focus_field(mut st.overlay.ql_editor, QuicklinkField.Name)
+    QuicklinkEditorState.select_all(mut st.overlay.ql_editor)
+    let vs = LauncherViewState.new()
+    LauncherViewState.settle_motion(mut vs)
+    provide { TextMeasure.Proportional } {
+        render_launcher(mut vs, st, FrameOptions { mode: ViewMode.Quicklinks, headless: true }, 1700000000, 1_000_000_000)
+    }
+    let want = view_glass_themed(vs.th, GlassTone.TextSelection)
+    let accent = view_glass_themed(vs.th, GlassTone.AccentFill)
+    assert want.r > 0.8 && want.g < 0.1
+    assert accent.g > accent.r
+    let found = false
+    for q in vs.buffers.quads {
+        let c = std.simd.f16x4.to_array(q.fill)
+        if (c[0].to_f32() - want.r * want.a).abs() < 0.01
+            && (c[1].to_f32() - want.g * want.a).abs() < 0.01
+            && (c[2].to_f32() - want.b * want.a).abs() < 0.01
+            && (c[3].to_f32() - want.a).abs() < 0.01 {
+            found = true
+            break
+        }
+    }
+    assert found
+}
+
+test "deleting a staged quicklink from Root clears the chip and drops its row" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Root, true)
+        st.visible = true
+        st.catalog.quicklinks = builtin_quicklinks()
+        let vs = LauncherViewState.new()
+        let gi = quicklink_find_idx(st.catalog.quicklinks, "gh") ?? 0
+        let gh = st.catalog.quicklinks[gi].clone()
+        app_stage_root_arg(mut st, mut vs, host, StagedRootArg.Quicklink { ql: gh })
+        app_set_query_plain(mut st, "widgets")
+        app_refresh_results(mut st, mut vs, host)
+        assert root_has_staged_ql(st)
+        assert st.rows.len() == 1 && st.rows[0].uri_key == "ql:gh"
+        let stale = st.rows[0].clone()
+
+        // Delete through the Root action menu while the quicklink is staged.
+        app_open_actions(mut st, host)
+        assert st.overlay.actions.open
+        app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.DeleteQuicklink, 100)
+        assert quicklink_find_idx(st.catalog.quicklinks, "gh") is .None
+        assert !root_has_staged_ql(st)
+        assert !st.overlay.actions.open
+        assert st.overlay.toast == "Deleted quicklink \"gh\""
+        for row in st.rows {
+            assert row.uri_key != "ql:gh"
+        }
+
+        // A stale row pointing at the old index is still rejected instead of opening its neighbor.
+        st.rows = [stale]
+        app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.OpenUrl, 200)
+        assert st.overlay.toast == "Quicklinks changed. Choose a link again."
+    }
+}
+
+test "clicking inside the Quicklink editor URL field places the caret at start, middle, and end" {
+    provide { std.sys.Host, AppTest } {
+        provide { TextMeasure.Fixed } {
+            let host = HostHandle { raw: 0 }
+            let url = "https://example.com"
+            let link = quicklink_make(0, QuicklinkInput { keyword: "ex", name: "Example", url })
+            let r = ql_editor_field_rect(QuicklinkField.Url)
+            let left = r.x + QL_FORM_PAD_X
+            let mid_y = r.y + r.h * 0.5
+
+            // Click at start of URL.
+            let st = test_launcher(ViewMode.Quicklinks, true)
+            st.visible = true
+            st.catalog.quicklinks = [link.clone()]
+            let vs = LauncherViewState.new()
+            QuicklinkEditorState.open_edit(mut st.overlay.ql_editor, link)
+            app_handle_mouse_down(mut st, mut vs, host, left, mid_y, 0, 10)
+            assert st.overlay.ql_editor.url_cursor == 0 && st.overlay.ql_editor.url_anchor == 0
+            app_handle_text(mut st, mut vs, host, 'A', 20)
+            assert st.overlay.ql_editor.url == "Ahttps://example.com"
+
+            // Click in the middle (right after "https://", byte 8).
+            QuicklinkEditorState.open_edit(mut st.overlay.ql_editor, link)
+            let prefix_w = view_text_w("https://", TYPE_LABEL, 0)
+            app_handle_mouse_down(mut st, mut vs, host, left + prefix_w, mid_y, 0, 30)
+            assert st.overlay.ql_editor.url_cursor == 8 && st.overlay.ql_editor.url_anchor == 8
+            app_handle_text(mut st, mut vs, host, 'B', 40)
+            assert st.overlay.ql_editor.url == "https://Bexample.com"
+
+            // Click past the end of the URL after moving to Home.
+            app_handle_key(mut st, mut vs, host, KEY_HOME, 0, 50)
+            assert st.overlay.ql_editor.url_cursor == 0
+            app_handle_mouse_down(mut st, mut vs, host, r.right() - 2.0, mid_y, 0, 60)
+            assert st.overlay.ql_editor.url_cursor == st.overlay.ql_editor.url.len()
+            app_handle_text(mut st, mut vs, host, 'C', 70)
+            assert st.overlay.ql_editor.url == "https://Bexample.comC"
+
+            // Clicking an unfocused long URL uses its unscrolled start (scroll 0).
+            let long_url = "https://example.com/very/long/path/segment/one/two/three/four/five/six/seven/eight/nine/ten"
+            let long_link = quicklink_make(0, QuicklinkInput { keyword: "lg", name: "Long", url: long_url })
+            QuicklinkEditorState.open_edit(mut st.overlay.ql_editor, long_link)
+            QuicklinkEditorState.focus_field(mut st.overlay.ql_editor, QuicklinkField.Name)
+            app_handle_mouse_down(mut st, mut vs, host, left, mid_y, 0, 80)
+            assert st.overlay.ql_editor.active_field == QuicklinkField.Url
+            assert st.overlay.ql_editor.url_cursor == 0
+
+            // Clicking Open With still opens the app picker.
+            let app_r = ql_editor_field_rect(QuicklinkField.App)
+            app_handle_mouse_down(mut st, mut vs, host, app_r.x + 10.0, app_r.y + 10.0, 0, 90)
+            assert ql_picker_open(st)
+        }
+    }
+}
+
+test "ctl run staging a query quicklink clears open Root overlay sheets (#2128)" {
+    let host = HostHandle { raw: 0 }
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(ViewMode.Root, true)
+        let vs = LauncherViewState.new()
+        st.catalog.cmds = builtin_commands()
+        st.catalog.quicklinks = builtin_quicklinks()
+        st.visible = true
+
+        let add = ctl_req_json("quicklinks.add", CtlQuicklinkAddArgs {
+            keyword: "proj",
+            url: "https://example.test/{argument name=\"Team\"}",
+            name: "Project",
+        })
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, add, 100))
+
+        // Open a named-argument form in Root, then stage GitHub over it.
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("run", CtlRunArgs { command: "proj", reveal: true }), 200))
+        assert template_form_open(st)
+
+        let r_gh = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("run", CtlRunArgs { command: "gh", reveal: true }), 300)
+        assert ctl_response_is_ok(r_gh)
+        assert !template_form_open(st) && root_has_staged_ql(st) && st.mode is ViewMode.Root
+        provide { TextMeasure.Proportional } {
+            render_launcher(mut vs, st, FrameOptions { mode: ViewMode.Root, headless: true }, 1000, 1000)
+            let snap = build_ui_snapshot(st, vs)
+            let has_search = for el in snap.elements { if el.ref_id == "chrome:search" { break true } } else { false }
+            let has_tpl = for el in snap.elements { if el.ref_id == "tpl:field:0" { break true } } else { false }
+            assert has_search && !has_tpl
+        }
+
+        // Open What's New in Root, then stage GitHub over it.
+        app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("run", CtlRunArgs { command: "cmd:whats_new", reveal: true }), 400))
+        assert whats_new_open(st)
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("run", CtlRunArgs { command: "gh", reveal: true }), 500))
+        assert !whats_new_open(st) && root_has_staged_ql(st)
+
+        // Open script output in Root, then stage GitHub over it.
+        app_script_output_open(mut st, mut vs, host, "Out", "terminal", "done", 0, false, 600)
+        assert script_output_open(st)
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("run", CtlRunArgs { command: "gh", reveal: true }), 700))
+        assert !script_output_open(st) && root_has_staged_ql(st)
     }
 }

@@ -39,11 +39,20 @@ typedef struct {
     bool            ready;
     bool            allow_replace;
     bool            hold_create_resp;
+    int             probe_delay_ms;
+    bool            probe_reject_iface;
+    int             probe_calls;
+    bool            reg_reject;
+    int             reg_calls, reg_before_probe, reg_before_create, reg_opts_empty;
+    char            reg_app_id[64], reg_sig[16];
     uint32_t        create_code;
-    uint32_t        bind_code;
+    uint32_t        bind_code, bind_fail_code;
+    int             bind_fail_min_count, bind_counts[16];
     bool            bind_empty_shortcuts;
     bool            bind_omit_trigger;
     char            bind_trigger[128];
+    bool            bind_include_custom;
+    char            custom_trigger[128];
     int             create_calls;
     int             bind_calls;
     int             close_calls;
@@ -83,11 +92,30 @@ static void sleep_ms(int ms) {
     nanosleep(&ts, NULL);
 }
 
+static void append_bind_shortcut(DBusMessageIter *arr, const char *sid, bool omit_trigger, const char *trigger) {
+    DBusMessageIter st, sdict, sent, svar;
+    const char *tk = "trigger_description", *tv = trigger ? trigger : "";
+    dbus_message_iter_open_container(arr, DBUS_TYPE_STRUCT, NULL, &st);
+    dbus_message_iter_append_basic(&st, DBUS_TYPE_STRING, &sid);
+    dbus_message_iter_open_container(&st, DBUS_TYPE_ARRAY, "{sv}", &sdict);
+    if (!omit_trigger) {
+        dbus_message_iter_open_container(&sdict, DBUS_TYPE_DICT_ENTRY, NULL, &sent);
+        dbus_message_iter_append_basic(&sent, DBUS_TYPE_STRING, &tk);
+        dbus_message_iter_open_container(&sent, DBUS_TYPE_VARIANT, "s", &svar);
+        dbus_message_iter_append_basic(&svar, DBUS_TYPE_STRING, &tv);
+        dbus_message_iter_close_container(&sent, &svar);
+        dbus_message_iter_close_container(&sdict, &sent);
+    }
+    dbus_message_iter_close_container(&st, &sdict);
+    dbus_message_iter_close_container(arr, &st);
+}
+
 static void send_bind_response(DBusConnection *c, const char *req_p, uint32_t code, bool empty_list,
-                               bool omit_trigger, const char *trigger) {
+                               bool omit_trigger, const char *trigger,
+                               bool include_custom, const char *custom_trigger) {
     DBusMessage *sig = dbus_message_new_signal(req_p, SB_PORTAL_REQ_IFACE, "Response");
     assert(sig != NULL);
-    DBusMessageIter it, dict, ent, var, arr, st, sdict, sent, svar;
+    DBusMessageIter it, dict, ent, var, arr;
     dbus_uint32_t dc = code;
     dbus_message_iter_init_append(sig, &it);
     dbus_message_iter_append_basic(&it, DBUS_TYPE_UINT32, &dc);
@@ -99,20 +127,8 @@ static void send_bind_response(DBusConnection *c, const char *req_p, uint32_t co
         dbus_message_iter_open_container(&ent, DBUS_TYPE_VARIANT, "a(sa{sv})", &var);
         dbus_message_iter_open_container(&var, DBUS_TYPE_ARRAY, "(sa{sv})", &arr);
         if (!empty_list) {
-            const char *sid = "sb-1", *tk = "trigger_description", *tv = trigger ? trigger : "";
-            dbus_message_iter_open_container(&arr, DBUS_TYPE_STRUCT, NULL, &st);
-            dbus_message_iter_append_basic(&st, DBUS_TYPE_STRING, &sid);
-            dbus_message_iter_open_container(&st, DBUS_TYPE_ARRAY, "{sv}", &sdict);
-            if (!omit_trigger) {
-                dbus_message_iter_open_container(&sdict, DBUS_TYPE_DICT_ENTRY, NULL, &sent);
-                dbus_message_iter_append_basic(&sent, DBUS_TYPE_STRING, &tk);
-                dbus_message_iter_open_container(&sent, DBUS_TYPE_VARIANT, "s", &svar);
-                dbus_message_iter_append_basic(&svar, DBUS_TYPE_STRING, &tv);
-                dbus_message_iter_close_container(&sent, &svar);
-                dbus_message_iter_close_container(&sdict, &sent);
-            }
-            dbus_message_iter_close_container(&st, &sdict);
-            dbus_message_iter_close_container(&arr, &st);
+            append_bind_shortcut(&arr, "sb-1", omit_trigger, trigger);
+            if (include_custom) append_bind_shortcut(&arr, "sb-100", false, custom_trigger);
         }
         dbus_message_iter_close_container(&var, &arr);
         dbus_message_iter_close_container(&ent, &var);
@@ -167,6 +183,7 @@ static int count_bound_shortcuts(DBusMessage *m, char *ses_out, size_t ses_cap) 
     return n;
 }
 
+static void handle_mock_register(PortalMock *pm, DBusConnection *c, DBusMessage *m);
 static void *portal_thread(void *arg) {
     PortalMock *pm = (PortalMock *)arg;
     DBusError err;
@@ -194,14 +211,27 @@ static void *portal_thread(void *arg) {
         dbus_connection_read_write(c, 20);
         DBusMessage *m = NULL;
         while ((m = dbus_connection_pop_message(c)) != NULL) {
-            if (dbus_message_is_method_call(m, SB_DBUS_PROPS_IFACE, "Get")) {
-                DBusMessage *rep = dbus_message_new_method_return(m);
-                DBusMessageIter it, var;
-                dbus_uint32_t ver = 1u;
-                dbus_message_iter_init_append(rep, &it);
-                dbus_message_iter_open_container(&it, DBUS_TYPE_VARIANT, "u", &var);
-                dbus_message_iter_append_basic(&var, DBUS_TYPE_UINT32, &ver);
-                dbus_message_iter_close_container(&it, &var);
+            if (dbus_message_is_method_call(m, SB_PORTAL_REG_IFACE, "Register")) {
+                handle_mock_register(pm, c, m);
+            } else if (dbus_message_is_method_call(m, SB_DBUS_PROPS_IFACE, "Get")) {
+                pthread_mutex_lock(&pm->mu);
+                int delay_ms = pm->probe_delay_ms;
+                pm->probe_delay_ms = 0;
+                bool reject = pm->probe_reject_iface;
+                pm->probe_calls++;
+                pthread_mutex_unlock(&pm->mu);
+                if (delay_ms > 0) sleep_ms(delay_ms);
+                DBusMessage *rep = reject
+                    ? dbus_message_new_error(m, DBUS_ERROR_UNKNOWN_INTERFACE, "no GlobalShortcuts")
+                    : dbus_message_new_method_return(m);
+                if (!reject) {
+                    DBusMessageIter it, var;
+                    dbus_uint32_t ver = 1u;
+                    dbus_message_iter_init_append(rep, &it);
+                    dbus_message_iter_open_container(&it, DBUS_TYPE_VARIANT, "u", &var);
+                    dbus_message_iter_append_basic(&var, DBUS_TYPE_UINT32, &ver);
+                    dbus_message_iter_close_container(&it, &var);
+                }
                 dbus_connection_send(c, rep, NULL);
                 dbus_message_unref(rep);
             } else if (dbus_message_is_method_call(m, SB_PORTAL_GS_IFACE, "CreateSession")) {
@@ -250,18 +280,21 @@ static void *portal_thread(void *arg) {
                 dbus_message_unref(rep);
 
                 pthread_mutex_lock(&pm->mu);
-                uint32_t bc = pm->bind_code;
+                uint32_t bc = (pm->bind_fail_min_count > 0 && n_bound >= pm->bind_fail_min_count) ? pm->bind_fail_code : pm->bind_code;
                 bool empty = pm->bind_empty_shortcuts;
                 bool omit_trig = pm->bind_omit_trigger;
-                char trig[128];
+                bool inc_custom = pm->bind_include_custom;
+                char trig[128], ctrig[128];
                 snprintf(trig, sizeof(trig), "%s", pm->bind_trigger);
+                snprintf(ctrig, sizeof(ctrig), "%s", pm->custom_trigger);
+                if (pm->bind_calls < 16) pm->bind_counts[pm->bind_calls] = n_bound;
                 pm->bind_calls++;
                 pm->last_bound_count = n_bound;
                 snprintf(pm->last_session, sizeof(pm->last_session), "%s", ses_p);
                 pthread_cond_broadcast(&pm->cv);
                 pthread_mutex_unlock(&pm->mu);
 
-                send_bind_response(c, req_p, bc, empty, omit_trig, trig);
+                send_bind_response(c, req_p, bc, empty, omit_trig, trig, inc_custom, ctrig);
             } else if (dbus_message_is_method_call(m, SB_PORTAL_SES_IFACE, "Close")) {
                 pthread_mutex_lock(&pm->mu);
                 pm->close_calls++;
@@ -745,6 +778,8 @@ static void test_hyprland_portal_bind(void) {
     assert(unsetenv("XDG_CURRENT_DESKTOP") == 0);
 }
 
+#include "hotkeys_portal_custom_test_cases.h"
+
 int main(void) {
     assert(unsetenv("HYPRLAND_INSTANCE_SIGNATURE") == 0);
     assert(unsetenv("XDG_CURRENT_DESKTOP") == 0);
@@ -754,6 +789,10 @@ int main(void) {
     test_portal_restart_and_session_closed();
     test_assigned_trigger_and_shortcuts_changed();
     test_hyprland_portal_bind();
+    test_custom_hotkey_assigned_triggers();
+    test_portal_slow_start_and_late_owner();
+    test_portal_registry_app_id();
+    test_portal_startup_hold_and_rebind_restore();
     printf("hotkeys_portal_linux_test: PASS\n");
     return 0;
 }

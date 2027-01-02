@@ -2,22 +2,32 @@
 /// and Root widget strip refreshes (`[[widgets]]`).
 namespace switchblade
 
+priv fn plugin_read_clipboard_html(st: LauncherState, host: HostHandle) -> str needs { Clipboard } {
+    if !st.is_live() {
+        for c in st.clipboard.items { if !(c.kind is ClipKind.Image) { break c.html.clone() } } else { "" }
+    } else {
+        host_clipboard_read_rich(host, ClipRichFormat.Html)
+    }
+}
+
 priv fn plugin_root_make_turn(
     st: LauncherState,
     host: HostHandle,
     grants: plugin.Grants,
     now_ns: u64,
 ) -> plugin.host.TurnInput needs { Clipboard, std.sys.Clock } {
-    let clip_text: str = if grants.clipboard is .ReadWrite {
-        app_read_clipboard_context(st, host)
+    let (clip_text, clip_html): (str, str) = if grants.clipboard is .ReadWrite {
+        let text = app_read_clipboard_context(st, host)
+        let html = if text.len() > 0 { plugin_read_clipboard_html(st, host) } else { "" }
+        (text, html)
     } else {
-        ""
+        ("", "")
     }
     plugin.host.TurnInput {
         now_ms: now_epoch_ms(),
         mono_ms: now_ns / 1_000_000,
         clipboard_text: clip_text,
-        clipboard_html: "",
+        clipboard_html: clip_html,
     }
 }
 
@@ -34,7 +44,7 @@ priv fn plugin_root_toast(
     if st.visible {
         app_set_toast(mut st, text, now_ns)
     } else {
-        Notify.hud_toast(host, text, PLUGIN_HUD_TOAST_MS)
+        app_post_hud_toast(mut st, host, text, PLUGIN_HUD_TOAST_MS)
     }
 }
 
@@ -58,11 +68,7 @@ priv fn plugin_root_spawn(
         trigger: trigger.clone(),
         plugin: plugin.Info { slug: slug.clone(), version: version.clone() },
         selection: .None,
-        env: plugin.Env {
-            platform: plugin_abi_platform(st.platform),
-            theme: plugin_abi_theme(st),
-            reduced_motion: st.panel.reduced_motion,
-        },
+        env: plugin_abi_env(st),
         now_ms: turn.now_ms,
         mono_ms: turn.mono_ms,
         last_trap: .None,
@@ -74,7 +80,7 @@ priv fn plugin_root_spawn(
     }
 }
 
-priv struct PluginRootEffectCtx {
+priv struct PluginRootEffectContext {
     slug: str
     title: str
     instance_id: u64
@@ -86,15 +92,27 @@ priv struct PluginRootEffectCtx {
 priv fn plugin_root_drain_outcome(
     mut st: LauncherState,
     host: HostHandle,
-    ctx: PluginRootEffectCtx,
+    ctx: PluginRootEffectContext,
     mut inst: plugin.host.PluginInstance,
     mut req_map: Vec<(u64, u64)>,
     outcome: plugin.host.TurnOutcome,
     now_ns: u64,
     depth: u32,
 ) -> (bool, bool, bool) needs { AppServices, std.sys.Clock } {
+    let store_dirty = false
+    let secrets_dirty = false
+    for eff in outcome.effects {
+        match eff {
+            .StoreDirty => store_dirty = true
+            .SecretsDirty => secrets_dirty = true
+            _ => ()
+        }
+    }
+    let save_failed = !plugin_root_persist_dirty(mut st, host, ctx, inst, store_dirty, secrets_dirty, now_ns)
     let follow_ups: Vec<plugin.Event> = []
     let want_hide = false
+    let open_failed = false
+    let clip_failed = false
     let want_yield = false
     for eff in outcome.effects {
         match eff {
@@ -132,28 +150,34 @@ priv fn plugin_root_drain_outcome(
             }
             .ClipWrite { clip, ttl_ms } => {
                 let _ = ttl_ms
-                let cctx = PluginClipCtx { slug: ctx.slug.clone(), title: ctx.title.clone(), instance_id: ctx.instance_id, grants: ctx.grants.clone(), is_root: true }
-                plugin_apply_clip_write(mut st, host, cctx, clip, now_ns)
+                let cctx = PluginClipContext { slug: ctx.slug.clone(), title: ctx.title.clone(), instance_id: ctx.instance_id, grants: ctx.grants.clone(), is_root: true }
+                if !plugin_apply_clip_write(mut st, host, cctx, clip, now_ns) { clip_failed = true }
             }
             .ClipPaste { req_id, clip, hide } => {
-                let cctx = PluginClipCtx { slug: ctx.slug.clone(), title: ctx.title.clone(), instance_id: ctx.instance_id, grants: ctx.grants.clone(), is_root: true }
+                let cctx = PluginClipContext { slug: ctx.slug.clone(), title: ctx.title.clone(), instance_id: ctx.instance_id, grants: ctx.grants.clone(), is_root: true }
                 let (done, sub_hide) = plugin_apply_clip_paste(mut st, host, cctx, req_id, clip, hide, now_ns)
+                if done is .Some(.PasteDone { result: .Err(_), .. }) { clip_failed = true }
                 if sub_hide { want_hide = true }
                 if done is .Some(ev) { follow_ups.push(ev) }
             }
-            .Toast { message } => plugin_root_toast(mut st, host, ctx.title, ctx.slug, message, now_ns)
-            .OpenUrl { url } => { let _ = Extensions.open_url(url) }
+            .Toast { message } => if !clip_failed && !save_failed { plugin_root_toast(mut st, host, ctx.title, ctx.slug, message, now_ns) }
+            .OpenUrl { url } => {
+                if !Extensions.open_url(url) {
+                    open_failed = true
+                    plugin_root_toast(mut st, host, ctx.title, ctx.slug, "Couldn't open link", now_ns)
+                }
+            }
             .ClosePanel => {
                 if st.visible { want_hide = true }
             }
-            .StoreDirty => plugin_persist_kv(mut st, ctx.slug, ctx.instance_id, inst, false)
-            .SecretsDirty => plugin_persist_kv(mut st, ctx.slug, ctx.instance_id, inst, true)
+            .StoreDirty | .SecretsDirty => ()
             .YieldRequested => want_yield = true
         }
     }
     for ev in outcome.pending_events {
         follow_ups.push(ev.clone())
     }
+    let keep_open = open_failed || clip_failed || save_failed
     if depth < PLUGIN_MAX_EFFECT_DEPTH {
         for ev in follow_ups {
             let turn = plugin_root_make_turn(st, host, ctx.grants, now_ns)
@@ -162,13 +186,13 @@ priv fn plugin_root_drain_outcome(
                     let (ok, sub_hide, sub_yield) = plugin_root_drain_outcome(mut st, host, ctx, mut inst, mut req_map, next_out, now_ns, depth + 1)
                     if sub_hide { want_hide = true }
                     if sub_yield { want_yield = true }
-                    if !ok { return (false, want_hide, want_yield) }
+                    if !ok { return (false, want_hide && !keep_open, want_yield) }
                 }
-                .Err(_) => return (false, want_hide, want_yield)
+                .Err(_) => return (false, want_hide && !keep_open, want_yield)
             }
         }
     }
-    (true, want_hide, want_yield)
+    (true, want_hide && !keep_open, want_yield)
 }
 
 priv fn plugin_root_close_inline_entry(mut st: LauncherState, host: HostHandle, mut p: InlineProvider) needs { Http, Store } {
@@ -285,8 +309,10 @@ priv fn app_plugin_inline_sync_providers(mut st: LauncherState, host: HostHandle
 
 priv fn app_plugin_root_rebuild_preserving_sel(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
     if !(st.mode is ViewMode.Root) { return () }
-    let prev: Option<DisplayRow> = if st.selected < st.rows.len() {
-        .Some(st.rows[st.selected].clone())
+    let prev_sel = st.selected
+    let was_visible = root_row_visible(st, prev_sel)
+    let prev: Option<DisplayRow> = if prev_sel < st.rows.len() {
+        .Some(st.rows[prev_sel].clone())
     } else {
         .None
     }
@@ -299,6 +325,7 @@ priv fn app_plugin_root_rebuild_preserving_sel(mut st: LauncherState, host: Host
             }
         }
     }
+    st.scroll_y = root_scroll_after_refresh(st, prev_sel, st.selected, was_visible)
     st.dirty = true
 }
 
@@ -374,7 +401,7 @@ priv fn app_plugin_inline_query_one(
                 st.live.plugin_root.inline_providers[idx].trapped = true
                 return ()
             }
-            let ctx = PluginRootEffectCtx { slug: slug.clone(), title: title.clone(), instance_id, grants: grants.clone() }
+            let ctx = PluginRootEffectContext { slug: slug.clone(), title: title.clone(), instance_id, grants: grants.clone() }
             let (init_ok, init_hide, init_yield) = plugin_root_drain_outcome(mut st, host, ctx, mut fresh, mut req_map, init_out, now_ns, 0)
             if init_hide { want_hide = true }
             if init_yield { want_yield = true }
@@ -386,7 +413,7 @@ priv fn app_plugin_inline_query_one(
             fresh
         }
     }
-    let ctx = PluginRootEffectCtx { slug: slug.clone(), title, instance_id, grants: grants.clone() }
+    let ctx = PluginRootEffectContext { slug: slug.clone(), title, instance_id, grants: grants.clone() }
     let turn = plugin_root_make_turn(st, host, grants, now_ns)
     let ok = true
     match inst.send_event(.Query { text: query.clone(), composing: false }, turn) {
@@ -443,8 +470,12 @@ priv fn app_plugin_root_tick(mut st: LauncherState, host: HostHandle, now_ns: u6
     if !st.visible || !(st.mode is ViewMode.Root) { return () }
     let due = st.live.plugin_root.inline_due_ns
     if due == 0 || now_ns < due { return () }
+    if !(st.scope is SearchScope.Root) || st.input.active_arg is .Some {
+        return ()
+    }
     st.live.plugin_root.inline_due_ns = 0
-    if !(st.scope is SearchScope.Root) || st.input.active_arg is .Some || std.text.trim(st.query).len() == 0 {
+    if std.text.trim(st.query).len() == 0 {
+        st.live.plugin_root.inline_pending_query = ""
         return ()
     }
     let q = st.query.clone()
@@ -478,7 +509,7 @@ priv fn app_plugin_inline_send_event(
         st.live.plugin_root.inline_providers[idx].req_map = move req_map
         return ()
     }
-    let ctx = PluginRootEffectCtx { slug: slug.clone(), title, instance_id, grants: grants.clone() }
+    let ctx = PluginRootEffectContext { slug: slug.clone(), title, instance_id, grants: grants.clone() }
     let turn = plugin_root_make_turn(st, host, grants, now_ns)
     let ok = true
     let want_hide = false
@@ -528,7 +559,24 @@ priv fn app_plugin_inline_send_action(
     }
 }
 
-/// Activate the first non-destructive action on a `PluginInline` Root row (`Return` / click).
+/// Trigger an inline Root plugin action, arming Root's two-step confirmation when `confirm` is set or `destructive` is true.
+priv fn app_plugin_inline_trigger_action(
+    mut st: LauncherState,
+    host: HostHandle,
+    uri_key: str,
+    action_id: str,
+    item_id: str,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    let .Some(act) = plugin_inline_find_action(st.live.plugin_root, uri_key, item_id, action_id) else {
+        let _ = app_clear_system_confirm(mut st)
+        return ()
+    }
+    if app_try_arm_plugin_inline_confirm(mut st, uri_key, item_id, act, now_ns) { return () }
+    app_plugin_inline_send_action(mut st, host, uri_key, action_id, item_id, now_ns)
+}
+
+/// Activate an armed confirmation or the first non-destructive action on a `PluginInline` Root row (`Return` / click).
 priv fn app_plugin_inline_activate(
     mut st: LauncherState,
     host: HostHandle,
@@ -536,10 +584,18 @@ priv fn app_plugin_inline_activate(
     item_id: str,
     now_ns: u64,
 ) needs { AppServices, std.sys.Clock } {
+    if st.overlay.confirm_plugin is .Some(armed) && armed.uri_key == uri_key && armed.item_id == item_id {
+        if st.overlay.confirm_until_ns > 0 && now_ns <= st.overlay.confirm_until_ns {
+            let action_id = armed.action_id.clone()
+            app_plugin_inline_trigger_action(mut st, host, uri_key, action_id, item_id, now_ns)
+            return ()
+        }
+        let _ = app_clear_system_confirm(mut st)
+    }
     let .Some((action_id, target_id, _)) = plugin_inline_primary_action(st.live.plugin_root, uri_key, item_id) else {
         return ()
     }
-    app_plugin_inline_send_action(mut st, host, uri_key, action_id, target_id, now_ns)
+    app_plugin_inline_trigger_action(mut st, host, uri_key, action_id, target_id, now_ns)
 }
 
 /// Dispatch a `⌘K` `RowActionKind.PluginAction { index }` chosen on a `PluginInline` Root row.
@@ -552,7 +608,28 @@ priv fn app_plugin_inline_action(
     let i = index.to_u64()
     if i >= st.live.plugin_root.inline_menu_actions.len() { return () }
     let (uri_key, action_id, item_id) = st.live.plugin_root.inline_menu_actions[i].clone()
-    app_plugin_inline_send_action(mut st, host, uri_key, action_id, item_id, now_ns)
+    app_plugin_inline_trigger_action(mut st, host, uri_key, action_id, item_id, now_ns)
+}
+
+/// Run the first inline plugin action whose shortcut matches `(key, mods)` on the selected Root row.
+priv fn app_plugin_inline_try_shortcut(
+    mut st: LauncherState,
+    host: HostHandle,
+    key: u32,
+    mods: KeyMods,
+    is_repeat: bool,
+    now_ns: u64,
+) -> bool needs { AppServices, std.sys.Clock } {
+    if !(root_selected_kind(st) is .Some(DisplayRowKind.PluginInline)) { return false }
+    let uri_key = st.rows[st.selected].plugin_uri.clone()
+    let item_id = st.rows[st.selected].plugin_item_id.clone()
+    if plugin_inline_shortcut_action(st.live.plugin_root, uri_key, item_id, key, mods) is .Some((action_id, target_id, _)) {
+        if !is_repeat {
+            app_plugin_inline_trigger_action(mut st, host, uri_key, action_id, target_id, now_ns)
+        }
+        return true
+    }
+    false
 }
 
 /// Route an `HttpEvent` for a non-view plugin `instance_id` (inline provider or widget refresh).
@@ -565,6 +642,7 @@ priv fn app_plugin_root_on_http(
     ev: HttpEvent,
     now_ns: u64,
 ) needs { AppServices, std.sys.Clock } {
+    if app_plugin_bg_on_http(mut st, host, instance_id, plugin_req_id, ev, now_ns) { return () }
     let is_terminal = !(ev.kind is HttpEventKind.Headers || ev.kind is HttpEventKind.Chunk)
     for i: u64 in 0..st.live.plugin_root.inline_providers.len() {
         if st.live.plugin_root.inline_providers[i].instance_id == instance_id {
@@ -593,7 +671,7 @@ priv fn app_plugin_root_on_http(
             }
             let msg = plugin_http_event_to_abi(plugin_req_id, ev)
             let turn = plugin_root_make_turn(st, host, grants, now_ns)
-            let ctx = PluginRootEffectCtx { slug: slug.clone(), title, instance_id, grants }
+            let ctx = PluginRootEffectContext { slug: slug.clone(), title, instance_id, grants }
             let ok = match inst.send_event(msg, turn) {
                 .Ok(out) => {
                     let (ev_ok, _, _) = plugin_root_drain_outcome(mut st, host, ctx, mut inst, mut req_map, out, now_ns, 0)

@@ -68,7 +68,7 @@ priv fn app_sync_update_cmds(mut st: LauncherState) {
         }
     }
     if check_ix is .Some(ix) {
-        st.catalog.cmds[ix] = cmd_make(SystemAction.CheckUpdates, CmdText { title: "Check for Updates", subtitle: st.rt.updater.status.summary(), keywords: "update updates upgrade version release new version", symbol: "arrow.down.circle.fill" })
+        st.catalog.cmds[ix] = cmd_make(SystemAction.CheckUpdates, CmdText { title: "Check for Updates", subtitle: st.rt.updater.summary(), keywords: "update updates upgrade version release new version", symbol: "arrow.down.circle.fill" })
     }
     if st.rt.updater.status.installable() is .Some(ver) {
         st.catalog.cmds.push(cmd_make(SystemAction.InstallUpdate, CmdText { title: "Install Switchblade $ver", subtitle: "Restart Switchblade to install update", keywords: "update upgrade install update restart version", symbol: "arrow.down.circle.fill" }))
@@ -90,7 +90,7 @@ priv fn app_update_tick(mut st: LauncherState, host: HostHandle, now_s: i64, now
         app_sync_update_cmds(mut st)
         st.dirty = true
     }
-    if !st.rt.updater.status.is_busy() && st.rt.updater.next_check_s > 0 && now_s >= st.rt.updater.next_check_s {
+    if st.rt.updater.automatic && !st.rt.updater.status.is_busy() && st.rt.updater.next_check_s > 0 && now_s >= st.rt.updater.next_check_s {
         st.rt.updater.next_check_s = now_s + update_check_interval_s(st.rt.updater.channel)
         let act = update_begin_check(mut st.rt.updater, false, now_s)
         host_update_exec(mut st, host, act, now_s, now_ns)
@@ -131,7 +131,7 @@ priv fn app_update_drain(mut st: LauncherState, mut vs: LauncherViewState, host:
 
 priv fn app_check_updates(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Updater, std.sys.Clock } {
     if !st.rt.updater.enabled {
-        app_set_toast(mut st, UPDATE_OFF_MESSAGE, now_ns)
+        app_set_toast(mut st, st.rt.updater.off_message(), now_ns)
         return ()
     }
     if st.rt.updater.status.installable() is .Some {
@@ -139,7 +139,7 @@ priv fn app_check_updates(mut st: LauncherState, host: HostHandle, now_ns: u64) 
         return ()
     }
     if st.rt.updater.status.is_busy() {
-        app_set_toast(mut st, st.rt.updater.status.summary(), now_ns)
+        app_set_toast(mut st, st.rt.updater.summary(), now_ns)
         return ()
     }
     let now_s = now_epoch_s()
@@ -151,7 +151,7 @@ priv fn app_check_updates(mut st: LauncherState, host: HostHandle, now_ns: u64) 
 
 priv fn app_install_update(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Updater, std.sys.Clock } {
     if !st.rt.updater.enabled {
-        app_set_toast(mut st, UPDATE_OFF_MESSAGE, now_ns)
+        app_set_toast(mut st, st.rt.updater.off_message(), now_ns)
         return ()
     }
     match st.rt.updater.status.installable() {
@@ -168,8 +168,14 @@ priv fn app_install_update(mut st: LauncherState, host: HostHandle, now_ns: u64)
 }
 
 priv fn app_toggle_auto_updates(mut st: LauncherState, now_ns: u64) needs { Store } {
+    if !st.rt.updater.enabled && st.rt.updater.off_reason.len() > 0 {
+        app_set_toast(mut st, st.rt.updater.off_message(), now_ns)
+        return ()
+    }
     st.overrides.auto_updates = !st.overrides.auto_updates
     st.overrides.auto_updates_set = true
     st.rt.updater.automatic = st.overrides.auto_updates
+    app_sync_update_cmds(mut st)
+    st.dirty = true
     app_save_overrides_toast(mut st, if st.overrides.auto_updates { "Automatic updates on" } else { "Automatic updates off" }, now_ns)
 }

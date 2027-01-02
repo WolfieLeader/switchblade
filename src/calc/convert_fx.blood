@@ -57,32 +57,44 @@ priv fn conv_has_currency_symbol(q: str) -> bool {
     false
 }
 
-/// Parse an ASCII-letter unit word (with optional leading `°`) plus at most one `/` and any
-/// immediately following ASCII letters, keeping slashed symbols (`km/h`, `m/s`) and in-progress
-/// prefixes (`km/`, `m/`) together while leaving a second `/` unconsumed.
+/// Parse an ASCII-letter unit word (with optional leading `°`) plus at most one `/` when it ends `s`
+/// (in-progress prefix like `km/`, `m/`) or is immediately followed by ASCII letters (`km/h`, `m/s`),
+/// leaving division slashes (`km/2`, `km/ 2`, `km/h/2`) unconsumed.
 priv fn conv_parse_unit_word(s: str, at: u64) -> Option<ConvToken> {
     let tk = conv_parse_token(s, at) ?? return .None
     if tk.end >= s.len() || s.byte(tk.end) != '/' { return .Some(tk) }
+    let after = tk.end + 1
+    if after < s.len() && !std.text.is_ascii_alpha(s.byte(after)) { return .Some(tk) }
     let start = tk.end - tk.text.len()
-    let end = std.text.skip_bytes(s, tk.end + 1, std.text.is_ascii_alpha)
+    let end = std.text.skip_bytes(s, after, std.text.is_ascii_alpha)
     .Some(ConvToken { text: s[start..end].clone(), end })
 }
 
 /// Parse a unit token at `at` in `lower`: a currency symbol (normalized to its lowercase ISO code),
-/// the two-word symbol `fl oz` (and in-progress `fl o`), or an ASCII-letter unit word (with optional
-/// leading `°` and at most one `/` segment).
+/// a standalone `°` angle symbol, a squared area symbol (`m2`/`m²`, `km2`/`km²`, `ft2`/`ft²`,
+/// `mi2`/`mi²`), a two-word unit (`fl oz`, `sq mi`, `square feet`, `short ton`, `long ton`,
+/// `deg c`/`deg f`), or an ASCII-letter unit word (with optional leading `°` and at most one `/`).
 priv fn conv_parse_unit_token(lower: str, at: u64) -> Option<ConvToken> {
     if conv_currency_symbol_at(lower, at) is .Some((code, end)) {
         return .Some(ConvToken { text: code, end })
     }
+    let has_deg = at + 1 < lower.len() && lower.byte(at) == 0xC2 && lower.byte(at + 1) == 0xB0
+    if has_deg && (at + 2 == lower.len() || !std.text.is_ascii_alpha(lower.byte(at + 2))) {
+        return .Some(ConvToken { text: "°", end: at + 2 })
+    }
     let tk = conv_parse_unit_word(lower, at) ?? return .None
-    if tk.text == "fl" {
-        let next = skip_spaces(lower, tk.end)
-        if next > tk.end {
-            let end = std.text.skip_bytes(lower, next, std.text.is_ascii_alpha)
-            let tail = lower[next..end]
-            if tail == "oz" { return .Some(ConvToken { text: "fl oz", end }) }
-            if tail == "o" { return .Some(ConvToken { text: "fl o", end }) }
+    if !has_deg {
+        if conv_is_area_base(tk.text) {
+            if tk.end < lower.len() && lower.byte(tk.end) == '2'
+                && (tk.end + 1 == lower.len() || !std.text.is_ascii_alnum(lower.byte(tk.end + 1))) {
+                return .Some(ConvToken { text: "${tk.text}2", end: tk.end + 1 })
+            }
+            if tk.end + 1 < lower.len() && lower.byte(tk.end) == 0xC2 && lower.byte(tk.end + 1) == 0xB2 {
+                return .Some(ConvToken { text: "${tk.text}²", end: tk.end + 2 })
+            }
+        }
+        if conv_parse_two_word_unit(tk.text, lower, tk.end) is .Some(tw) {
+            return .Some(tw)
         }
     }
     .Some(tk)
@@ -116,7 +128,7 @@ priv fn conv_scan_money_mag(lower: str, i: u64) -> (u64, u64) {
 /// `,`/`.` grouping and decimal separators, `_` digit separators, and an optional magnitude suffix
 /// (`k`/`m`/`b`/`t` or scale word like `million`). When `shorthand_only` is true, returns `.None`
 /// without allocating unless an underscore separator or magnitude suffix was present.
-priv fn conv_parse_money_number(lower: str, at: u64, shorthand_only: bool) -> Option<ConvNumber> {
+priv fn conv_parse_money_number(lower: str, at: u64, shorthand_only: bool, style: NumberStyle) -> Option<ConvNumber> {
     let n = lower.len()
     let i = at
     let negative = false
@@ -126,11 +138,11 @@ priv fn conv_parse_money_number(lower: str, at: u64, shorthand_only: bool) -> Op
     } else if i < n && lower.byte(i) == '+' {
         i = i + 1
     }
-    let span = calc_scan_decimal(lower, i, true, true) ?? return .None
-    let (exp10, end) = conv_scan_money_mag(lower, span.end)
+    let span = calc_scan_decimal_in(lower, i, true, true, style) ?? return .None
+    let exp_end = calc_scan_exp(lower, span.end)
+    let (exp10, end): (u64, u64) = if exp_end > span.end { (0, exp_end) } else { conv_scan_money_mag(lower, span.end) }
     if shorthand_only && !span.has_under && exp10 == 0 { return .None }
-    let mag = calc_parse_span(lower, i, span, exp10) ?? return .None
-    if !is_finite_f64(mag) { return .None }
+    let mag = calc_parse_span(lower, i, span, exp_end, exp10) ?? return .None
     let value = if negative { -mag } else { mag }
     .Some(ConvNumber { value, end })
 }
@@ -138,7 +150,7 @@ priv fn conv_parse_money_number(lower: str, at: u64, shorthand_only: bool) -> Op
 /// Parse a prefix-symbol currency amount at `at` in `lower`, accepting an optional leading `+`/`-`
 /// before the symbol (`-$50`, `-€50`, `-Rp16,000`) as well as after it (`$-50`), while rejecting
 /// double signs such as `-$-50`.
-priv fn conv_parse_prefix_money(lower: str, at: u64) -> Option<(str, ConvNumber)> {
+priv fn conv_parse_prefix_money(lower: str, at: u64, style: NumberStyle) -> Option<(str, ConvNumber)> {
     let i = at
     let has_sign = false
     let negative = false
@@ -152,7 +164,7 @@ priv fn conv_parse_prefix_money(lower: str, at: u64) -> Option<(str, ConvNumber)
     if has_sign && num_at < lower.len() && (lower.byte(num_at) == '-' || lower.byte(num_at) == '+') {
         return .None
     }
-    let num = conv_parse_money_number(lower, num_at, false) ?? return .None
+    let num = conv_parse_money_number(lower, num_at, false, style) ?? return .None
     let value = if negative { -num.value } else { num.value }
     .Some((code, ConvNumber { value, end: num.end }))
 }
@@ -160,8 +172,8 @@ priv fn conv_parse_prefix_money(lower: str, at: u64) -> Option<(str, ConvNumber)
 /// Parse a shorthand amount (`10k`, `2 million`, `10_000`) at `at` only when immediately followed
 /// by an explicit fiat or crypto unit (spaced code/name or suffix symbol like `10k€`, `10kR$`),
 /// leaving physical units like `10k`, `10k to c`, `10kg`, and `2m to ft` untouched.
-priv fn conv_parse_shorthand_money(raw: str, lower: str, at: u64, rates: RateTable) -> Option<(ConvNumber, ConvUnit, u64, bool)> {
-    let num = conv_parse_money_number(lower, at, true) ?? return .None
+priv fn conv_parse_shorthand_money(raw: str, lower: str, at: u64, rates: RateTable, style: NumberStyle) -> Option<(ConvNumber, ConvUnit, u64, bool)> {
+    let num = conv_parse_money_number(lower, at, true, style) ?? return .None
     let src_at = skip_spaces(lower, num.end)
     let src = conv_parse_unit_token(lower, src_at) ?? return .None
     let from_unit = conv_lookup_with(src.text, rates) ?? return .None
@@ -187,15 +199,13 @@ priv fn conv_match_fiat(name: str, rates: RateTable) -> Option<ConvUnit> {
     conv_match_extra_fiat(name, rates)
 }
 
-/// True when a 3-letter uppercase ISO currency code collides with a common English word or unit,
-/// so a lowercase bare query (like `100 all` or `100 try`) must not trigger a conversion without
-/// either uppercase input (`100 ALL`, `100 TRY`) or an explicit currency target (`100 all to usd`).
+/// True when a 3-letter uppercase currency code collides with a physical or data unit name,
+/// so a lowercase bare query (like `100 bar` or `100 ton`) requires either uppercase input or
+/// an explicit currency target. Non-unit ISO codes such as `GEL` and `TRY` convert directly.
 @budget(max_heap_allocs: 0)
 priv fn conv_fx_is_ambiguous(code: str) -> bool {
     match code {
-        "ALL" | "CUP" | "TOP" | "TRY" | "PEN" | "MAD" | "BAM" | "GEL" | "BOB" | "SOS"
-        | "RON" | "ANG" | "MOP" | "STD" | "IMP" | "ERN" | "KID" | "MAN" | "GIP"
-        | "BTN" | "YER" | "TON" | "BAR" | "BIT" => true
+        "CUP" | "TON" | "BAR" | "BIT" => true
         _ => false
     }
 }

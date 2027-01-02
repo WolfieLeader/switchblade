@@ -68,13 +68,41 @@ static void test_words(void) {
     char word[96], slug[96];
     const char *q = "  Ephemeral ";
     CHECK(dict_clean_word((const uint8_t *)q, strlen(q), word, sizeof(word), slug, sizeof(slug)));
-    CHECK(strcmp(word, "ephemeral") == 0);
-    CHECK(strcmp(slug, "ephemeral") == 0);
+    CHECK(strcmp(word, "Ephemeral") == 0);
+    CHECK(strcmp(slug, "%45phemeral") == 0);
 
     q = "New   York";
     CHECK(dict_clean_word((const uint8_t *)q, strlen(q), word, sizeof(word), slug, sizeof(slug)));
-    CHECK(strcmp(word, "new york") == 0);
-    CHECK(strcmp(slug, "new_york") == 0);
+    CHECK(strcmp(word, "New York") == 0);
+    CHECK(strcmp(slug, "%4eew_%59ork") == 0);
+
+    // #1869: preserve caller case and keep slugs distinct on case-insensitive NTFS.
+    q = "January";
+    CHECK(dict_clean_word((const uint8_t *)q, strlen(q), word, sizeof(word), slug, sizeof(slug)));
+    CHECK(strcmp(word, "January") == 0 && strcmp(slug, "%4aanuary") == 0);
+    q = "Paris";
+    CHECK(dict_clean_word((const uint8_t *)q, strlen(q), word, sizeof(word), slug, sizeof(slug)));
+    CHECK(strcmp(word, "Paris") == 0 && strcmp(slug, "%50aris") == 0);
+    q = "German";
+    CHECK(dict_clean_word((const uint8_t *)q, strlen(q), word, sizeof(word), slug, sizeof(slug)));
+    CHECK(strcmp(word, "German") == 0 && strcmp(slug, "%47erman") == 0);
+    q = "german";
+    CHECK(dict_clean_word((const uint8_t *)q, strlen(q), word, sizeof(word), slug, sizeof(slug)));
+    CHECK(strcmp(word, "german") == 0 && strcmp(slug, "german") == 0);
+
+    // #1932: accept abbreviations with periods and reject period-only inputs.
+    q = "e.g.";
+    CHECK(dict_clean_word((const uint8_t *)q, strlen(q), word, sizeof(word), slug, sizeof(slug)));
+    CHECK(strcmp(word, "e.g.") == 0 && strcmp(slug, "e%2eg%2e") == 0);
+    q = "i.e.";
+    CHECK(dict_clean_word((const uint8_t *)q, strlen(q), word, sizeof(word), slug, sizeof(slug)));
+    CHECK(strcmp(word, "i.e.") == 0 && strcmp(slug, "i%2ee%2e") == 0);
+    q = "a.m.";
+    CHECK(dict_clean_word((const uint8_t *)q, strlen(q), word, sizeof(word), slug, sizeof(slug)));
+    CHECK(strcmp(word, "a.m.") == 0 && strcmp(slug, "a%2em%2e") == 0);
+    CHECK(!dict_clean_word((const uint8_t *)".", 1, word, sizeof(word), slug, sizeof(slug)));
+    CHECK(!dict_clean_word((const uint8_t *)"..", 2, word, sizeof(word), slug, sizeof(slug)));
+    CHECK(!dict_clean_word((const uint8_t *)"...", 3, word, sizeof(word), slug, sizeof(slug)));
 
     q = "don't";
     CHECK(dict_clean_word((const uint8_t *)q, strlen(q), word, sizeof(word), slug, sizeof(slug)));
@@ -87,6 +115,33 @@ static void test_words(void) {
     q = "two words";
     CHECK(dict_clean_word((const uint8_t *)q, strlen(q), word, sizeof(word), slug, sizeof(slug)));
     CHECK(strcmp(word, "two words") == 0 && strcmp(slug, "two_words") == 0);
+
+    // #1401 / #1869: accented UTF-8 words are accepted with case preserved and percent-encoded in slugs/URLs.
+    char slug_big[DICT_SLUG_CAP];
+    char enc[256];
+    q = "caf\xC3\xA9";
+    CHECK(dict_clean_word((const uint8_t *)q, strlen(q), word, sizeof(word), slug_big, sizeof(slug_big)));
+    CHECK(strcmp(word, "caf\xC3\xA9") == 0 && strcmp(slug_big, "caf%c3%a9") == 0);
+    dict_urlencode(word, enc, sizeof(enc));
+    CHECK(strcmp(enc, "caf%C3%A9") == 0);
+
+    q = "na\xC3\xAFve";
+    CHECK(dict_clean_word((const uint8_t *)q, strlen(q), word, sizeof(word), slug_big, sizeof(slug_big)));
+    CHECK(strcmp(word, "na\xC3\xAFve") == 0 && strcmp(slug_big, "na%c3%afve") == 0);
+
+    q = "\xC3\xBC" "ber";
+    CHECK(dict_clean_word((const uint8_t *)q, strlen(q), word, sizeof(word), slug_big, sizeof(slug_big)));
+    CHECK(strcmp(word, "\xC3\xBC" "ber") == 0 && strcmp(slug_big, "%c3%bcber") == 0);
+
+    q = "CAF\xC3\x89";
+    CHECK(dict_clean_word((const uint8_t *)q, strlen(q), word, sizeof(word), slug_big, sizeof(slug_big)));
+    CHECK(strcmp(word, "CAF\xC3\x89") == 0 && strcmp(slug_big, "%43%41%46%c3%89") == 0);
+
+    // Reject invalid UTF-8, overlong sequences, surrogates, and Latin-1 operators.
+    CHECK(!dict_clean_word((const uint8_t *)"bad\xFF", 4, word, sizeof(word), slug_big, sizeof(slug_big)));
+    CHECK(!dict_clean_word((const uint8_t *)"\xC0\xAF", 2, word, sizeof(word), slug_big, sizeof(slug_big)));
+    CHECK(!dict_clean_word((const uint8_t *)"\xED\xA0\x80", 3, word, sizeof(word), slug_big, sizeof(slug_big)));
+    CHECK(!dict_clean_word((const uint8_t *)"\xC3\x97", 2, word, sizeof(word), slug_big, sizeof(slug_big)));
 }
 
 static void test_json(void) {
@@ -136,6 +191,32 @@ static void test_tsv(void) {
     CHECK(ml > 0);
     CHECK(strstr(miss, "DICT_V1\tMISS\t" DICT_SOURCE "\n") != NULL);
     CHECK(strstr(miss, "SUGGEST\tephemeral\tserendipity\n") != NULL);
+
+    // #1402: unreachable service emits ERR rather than MISS.
+    char err[128];
+    size_t el = dict_build_err(err, sizeof(err));
+    CHECK(el > 0);
+    CHECK(strcmp(err, "DICT_V1\tERR\t" DICT_SOURCE "\n") == 0);
+
+    // #1374: consecutive blocks sharing a part of speech continue numbering; a new heading resets to 1.
+    const char *pupil_def =
+        "[{\"word\":\"pupil\",\"meanings\":[{\"partOfSpeech\":\"noun\","
+        "\"definitions\":[{\"definition\":\"A learner.\"},{\"definition\":\"An orphan ward.\"}]}]},"
+        "{\"word\":\"pupil\",\"meanings\":[{\"partOfSpeech\":\"adjective\",\"definitions\":[]},"
+        "{\"partOfSpeech\":\"noun\","
+        "\"definitions\":[{\"definition\":\"Opening in the iris.\"},{\"definition\":\"Dark spot center.\"}]},"
+        "{\"partOfSpeech\":\"verb\",\"definitions\":[{\"definition\":\"To tutor.\"}]}]}]";
+    char pupil_tsv[DICT_TSV_CAP];
+    size_t pupil_len = 0;
+    CHECK(dict_build_ok("pupil", pupil_def, "[]", NULL, pupil_tsv, sizeof(pupil_tsv), &pupil_len));
+    CHECK(strstr(pupil_tsv,
+                 "POS\tnoun\t\n"
+                 "DEF\t1\t0\t\tA learner.\t\t\n"
+                 "DEF\t2\t0\t\tAn orphan ward.\t\t\n"
+                 "DEF\t3\t0\t\tOpening in the iris.\t\t\n"
+                 "DEF\t4\t0\t\tDark spot center.\t\t\n"
+                 "POS\tverb\t\n"
+                 "DEF\t1\t0\t\tTo tutor.\t\t\n") != NULL);
 
     const char *etym = "=== Etymology 1 ===\nFrom Latin.\n\n=== Noun ===\n...";
     char body[128];
@@ -376,6 +457,36 @@ static void test_cache(void) {
         (void)DeleteFileW(wpath);
     }
 
+    // #1869 / #1932: case-distinct entries and dotted abbreviations do not collide on disk.
+    {
+        const char *g_up = "DICT_V1\tOK\tTest\nHEAD\tGerman\t\t\t\nDEF\t1\t0\t\tOf Germany.\t\t\n";
+        const char *g_lo = "DICT_V1\tOK\tTest\nHEAD\tgerman\t\t\t\nDEF\t1\t0\t\tClosely related.\t\t\n";
+        const char *eg = "DICT_V1\tOK\tTest\nHEAD\te.g.\t\t\t\nDEF\t1\t0\t\tFor example.\t\t\n";
+        char gw1[96], gs1[DICT_SLUG_CAP], gw2[96], gs2[DICT_SLUG_CAP], ew[96], es[DICT_SLUG_CAP];
+        CHECK(dict_clean_word((const uint8_t *)"German", 6, gw1, sizeof(gw1), gs1, sizeof(gs1)));
+        CHECK(dict_clean_word((const uint8_t *)"german", 6, gw2, sizeof(gw2), gs2, sizeof(gs2)));
+        CHECK(dict_clean_word((const uint8_t *)"e.g.", 4, ew, sizeof(ew), es, sizeof(es)));
+        CHECK(dict_write_cache(gs1, g_up, strlen(g_up)));
+        CHECK(dict_write_cache(gs2, g_lo, strlen(g_lo)));
+        CHECK(dict_write_cache(es, eg, strlen(eg)));
+        dict_test_clear_mem();
+        uint64_t r1 = switchblade_mac_dict_lookup((const uint8_t *)"German", 6, out, sizeof(out));
+        CHECK(r1 == strlen(g_up) && memcmp(out, g_up, r1) == 0);
+        uint64_t r2 = switchblade_mac_dict_lookup((const uint8_t *)"german", 6, out, sizeof(out));
+        CHECK(r2 == strlen(g_lo) && memcmp(out, g_lo, r2) == 0);
+        uint64_t r3 = switchblade_mac_dict_lookup((const uint8_t *)"e.g.", 4, out, sizeof(out));
+        CHECK(r3 == strlen(eg) && memcmp(out, eg, r3) == 0);
+        const char *slugs[3] = { gs1, gs2, es };
+        for (size_t i = 0u; i < 3u; i++) {
+            char dp[2048];
+            wchar_t wdp[2048];
+            if (dict_cache_path(slugs[i], dp, sizeof(dp)) &&
+                MultiByteToWideChar(CP_UTF8, 0, dp, -1, wdp, 2048) > 0) {
+                (void)DeleteFileW(wdp);
+            }
+        }
+    }
+
     dict_test_clear_mem();
     wchar_t child[2048];
     int cw = swprintf(child, sizeof(child) / sizeof(child[0]), L"%ls\\Switchblade\\dict", root);
@@ -397,7 +508,7 @@ static void test_cache(void) {
 static void test_live(void) {
     size_t len = 0;
     char *json = dict_http_get("https://api.dictionaryapi.dev/api/v2/entries/en/ephemeral",
-                               DICT_HTTP_MAX_DEF, &len);
+                               DICT_HTTP_MAX_DEF, &len, NULL);
     if (!json || len == 0) {
         fprintf(stderr, "FAIL live: no HTTPS body (offline, proxy or TLS failure)\n");
         g_failures++;

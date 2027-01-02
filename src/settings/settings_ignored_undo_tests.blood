@@ -25,6 +25,7 @@ test "Ignored Patterns: extra Backspace removes last entry, Cmd+Z restores it an
             let st = tabs_state(Platform.MacOS)
             st.home = home.clone()
             st.demo = false
+            st.headless = false
 
             app_open_ignored_patterns_page(mut st)
             iu_add(mut st, mut vs, host, "1", 100)
@@ -139,6 +140,7 @@ test "Ignored Apps: Ctrl+Z restores removed apps, preserves ignored_apps_custom 
             let st = tabs_state(Platform.Linux)
             st.home = home.clone()
             st.demo = false
+            st.headless = false
 
             app_open_ignored_apps_page(mut st)
             let before = st.overrides.clip_ignore.len()
@@ -209,6 +211,7 @@ test "File Ignore Patterns: adds, prunes cached rows, removes with idx_stale, un
             let st = tabs_state(Platform.MacOS)
             st.home = home.clone()
             st.demo = false
+            st.headless = false
             st.rows = [
                 DisplayRow { kind: DisplayRowKind.Entry, title: "main.ts", subtitle: "", kind_label: "Code", copy_text: "/Users/demo/main.ts", uri_key: "file:/Users/demo/main.ts" },
                 DisplayRow { kind: DisplayRowKind.Entry, title: "notes.pdf", subtitle: "", kind_label: "Document", copy_text: "/Users/demo/notes.pdf", uri_key: "file:/Users/demo/notes.pdf" },
@@ -259,13 +262,14 @@ test "Included Folders: validates, persists, marks idx_stale, ignores held Delet
             let st = tabs_state(Platform.MacOS)
             st.home = home.clone()
             st.demo = false
+            st.headless = false
             st.rt.idx_stale = false
 
             app_open_file_include_folders_page(mut st)
             // Reject relative paths and bare disk root with a refusal note and no stale mark.
             iu_add(mut st, mut vs, host, "relative", 90)
             assert st.overrides.file_include_folders.len() == 0 && !st.rt.idx_stale
-            assert st.panel.settings.page is SettingsPage.FileIncludeFolders { note: "Use a ~/ or absolute folder path, not a disk root", .. }
+            assert st.panel.settings.page is SettingsPage.FileIncludeFolders { note: "Use a ~/ or absolute folder path, not / or the system drive root like C:\\", .. }
             app_ignored_page_set(mut st, "", "")
             iu_add(mut st, mut vs, host, "/", 95)
             assert st.overrides.file_include_folders.len() == 0 && !st.rt.idx_stale
@@ -309,5 +313,57 @@ test "Included Folders: validates, persists, marks idx_stale, ignores held Delet
             st.visible = true
             assert !app_file_scan_due(st) && app_watch_roots(st).len() == 0
         }
+    }
+}
+
+test "full ignore lists report that the list is full for a new valid entry (#1732)" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Settings, true)
+        st.overrides.clip_ignore = []
+        st.overrides.clip_ignore_set = Map.new()
+        st.overrides.ignored_patterns = []
+        st.overrides.file_ignore_patterns = []
+        for i: u64 in 0..64 {
+            assert OverrideStore.ignore_clip_source(mut st.overrides, "com.example.app$i")
+            assert OverrideStore.ignore_clip_pattern(mut st.overrides, "tok-$i-*")
+            assert OverrideStore.ignore_file_pattern(mut st.overrides, "*.ext$i")
+        }
+
+        // Ignored Apps: new valid entry says full; duplicate and blank-ish entry keep the existing note.
+        app_open_ignored_apps_page(mut st)
+        app_ignored_page_set(mut st, "com.example.fresh", "")
+        app_ignored_page_commit(mut st, host)
+        assert st.panel.settings.page is SettingsPage.IgnoredApps { draft: "com.example.fresh", note: "Ignore list is full (64 max)", .. }
+        assert !st.overrides.clip_ignore_set.contains("com.example.fresh")
+        app_ignored_page_set(mut st, "com.example.app0", "")
+        app_ignored_page_commit(mut st, host)
+        assert st.panel.settings.page is SettingsPage.IgnoredApps { note: "Already ignored, or not a valid ID", .. }
+        app_ignored_page_set(mut st, "   ", "")
+        app_ignored_page_commit(mut st, host)
+        assert st.panel.settings.page is SettingsPage.IgnoredApps { note: "Already ignored, or not a valid ID", .. }
+
+        // Ignored Patterns: new valid entry says full; duplicate and empty-body entry keep the existing note.
+        app_open_ignored_patterns_page(mut st)
+        app_ignored_page_set(mut st, "fresh-secret", "")
+        app_ignored_page_commit(mut st, host)
+        assert st.panel.settings.page is SettingsPage.IgnoredPatterns { draft: "fresh-secret", note: "Ignore list is full (64 max)", .. }
+        assert !st.overrides.ignored_patterns.contains("fresh-secret")
+        app_ignored_page_set(mut st, "tok-0-*", "")
+        app_ignored_page_commit(mut st, host)
+        assert st.panel.settings.page is SettingsPage.IgnoredPatterns { note: "Already ignored, or empty pattern", .. }
+
+        // File Ignore Patterns: new valid entry says full; duplicate and separator-only entry keep the existing note.
+        app_open_file_ignore_patterns_page(mut st)
+        app_ignored_page_set(mut st, "*.fresh", "")
+        app_ignored_page_commit(mut st, host)
+        assert st.panel.settings.page is SettingsPage.FileIgnorePatterns { draft: "*.fresh", note: "Ignore list is full (64 max)", .. }
+        assert !st.overrides.file_ignore_patterns.contains("*.fresh")
+        app_ignored_page_set(mut st, "*.ext0", "")
+        app_ignored_page_commit(mut st, host)
+        assert st.panel.settings.page is SettingsPage.FileIgnorePatterns { note: "Already ignored, or empty pattern", .. }
+        app_ignored_page_set(mut st, "///", "")
+        app_ignored_page_commit(mut st, host)
+        assert st.panel.settings.page is SettingsPage.FileIgnorePatterns { note: "Already ignored, or empty pattern", .. }
     }
 }

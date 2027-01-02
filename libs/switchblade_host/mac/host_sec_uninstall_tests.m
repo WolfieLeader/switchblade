@@ -72,6 +72,10 @@ static void test_uninstall_safety_gates(NSString *tmp_root) {
     SEC_CHECK(uninstall_is_removable_app_path(@"/Applications/Switchblade.app") == false);
     SEC_CHECK(uninstall_is_removable_app_path(@"/Applications/../System/Applications/Notes.app") == false);
     SEC_CHECK(uninstall_is_removable_app_path(@"/Applications/NotAnApp") == false);
+    SEC_CHECK(uninstall_is_removable_app_path(@"/Applications/Xcode.app") == true);
+    SEC_CHECK(uninstall_is_removable_app_path(@"/Applications/Xcode.app/Contents/Applications/DeviceHub.app") == false);
+    SEC_CHECK(uninstall_is_removable_app_path(@"/Applications/Xcode.app/Contents/Developer/Applications/Simulator.app") == false);
+    SEC_CHECK(uninstall_is_removable_app_path(@"/Users/test/Applications/Xcode-beta.app/Contents/Applications/Instruments.app") == false);
 
     // 4. Trash path allowlist: accepts only removable .app or direct child of allowlisted ~/Library subdir.
     NSString *fakeHome = @"/Users/fakeuser";
@@ -88,6 +92,8 @@ static void test_uninstall_safety_gates(NSString *tmp_root) {
     SEC_CHECK(uninstall_path_is_allowed_for_trash(@"/Users/fakeuser/Library/Caches/../Documents/secret.txt", fakeHome) == false);
     SEC_CHECK(uninstall_path_is_allowed_for_trash(@"/Users/fakeuser", fakeHome) == false);
     SEC_CHECK(uninstall_path_is_allowed_for_trash(@"/System/Applications/Calculator.app", fakeHome) == false);
+    SEC_CHECK(uninstall_path_is_allowed_for_trash(@"/Applications/Xcode.app/Contents/Applications/DeviceHub.app", fakeHome) == false);
+    SEC_CHECK(uninstall_path_is_allowed_for_trash(@"/Applications/Xcode.app/Contents/Developer/Applications/Simulator.app", fakeHome) == false);
 
     // 5. Symlink-safe bounded size calculation.
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -97,8 +103,16 @@ static void test_uninstall_safety_gates(NSString *tmp_root) {
     SEC_CHECK([payload writeToFile:[dir stringByAppendingPathComponent:@"a.bin"] atomically:YES]);
     // Symlink pointing outside should NOT follow target size.
     SEC_CHECK([fm createSymbolicLinkAtPath:[dir stringByAppendingPathComponent:@"link"] withDestinationPath:@"/System" error:nil]);
-    uint64_t sz = uninstall_path_size_bytes(dir);
-    SEC_CHECK(sz >= 1234 && sz < 2000);
+    bool sz_partial = true;
+    uint64_t sz = uninstall_path_size_bytes_limited(dir, UNINSTALL_SIZE_MAX_ENT, UNINSTALL_SIZE_MAX_NS, &sz_partial);
+    SEC_CHECK(sz >= 1234 && sz < 2000 && !sz_partial);
+    // Hitting the entry or time budget marks the reported size as partial.
+    bool ent_partial = false;
+    (void)uninstall_path_size_bytes_limited(dir, 1u, UNINSTALL_SIZE_MAX_NS, &ent_partial);
+    SEC_CHECK(ent_partial);
+    bool time_partial = false;
+    (void)uninstall_path_size_bytes_limited(dir, UNINSTALL_SIZE_MAX_ENT, 0uLL, &time_partial);
+    SEC_CHECK(time_partial);
 
     char canonical[PATH_MAX];
     SEC_CHECK(realpath(tmp_root.fileSystemRepresentation, canonical) != NULL);

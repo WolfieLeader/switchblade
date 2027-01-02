@@ -1,10 +1,11 @@
 /// Async live Weather HTTP state machine over the shared `HttpRouter` transport (`host_http.blood`).
-/// Drives Open-Meteo geocoding -> Nominatim fallback, ipwho.is -> GeoJS IP geolocation fallback,
+/// Drives Open-Meteo geocoding -> Nominatim fallback, GeoJS -> ipwho.is IP geolocation fallback,
 /// and Open-Meteo forecast (with 600 s failure cooldown) -> MET Norway compact fallback.
 namespace switchblade
 
 priv const WX_IMPERIAL: u64 = 1
 priv const WX_BACKGROUND: u64 = 2
+priv const WX_NO_IP_GEO: u64 = 4
 
 priv const WX_USER_AGENT: str = "Switchblade/2.0 (https://github.com/anomalyco/switchblade)"
 priv const WX_TIMEOUT_GEO_MS: u64 = 4_000
@@ -25,6 +26,7 @@ priv const WX_ERR_SERVICE: str = "ERR\tUnable to reach weather service\n"
 @derive(Copy, Eq)
 pub enum WxPhase {
     Idle,
+    Locating,
     GeoPrimary,
     GeoFallback,
     IpPrimary,
@@ -44,6 +46,7 @@ pub struct WeatherNetState {
     pub om_cooldown_until: i64 = 0
     pub seq: u64 = 0
     pub req_id: u64 = 0
+    pub loc_seq: u64 = 0
     pub active: bool = false
     pub phase: WxPhase = WxPhase.Idle
     pub imperial: bool = false
@@ -200,17 +203,38 @@ priv fn wx_iana_offset_at(tz_name: str, now_s: i64) -> Option<i64> {
     if low == "america/st_johns" {
         return .Some(dt_offset_at(DtZone { name: "Newfoundland", std_offset_s: -12600, rule: DtRule.Us }, now_s))
     }
-    let alias = match low {
-        "asia/kolkata" | "asia/calcutta" => "india"
-        "asia/saigon" => "ho chi minh"
-        "asia/katmandu" => "kathmandu"
-        "europe/kiev" => "kyiv"
-        "america/indiana/indianapolis" | "america/kentucky/louisville" => "eastern"
-        "america/boise" => "mountain"
-        "america/edmonton" => "calgary"
-        "america/winnipeg" => "central"
-        "etc/utc" | "etc/gmt" | "etc/gmt+0" | "etc/gmt-0" | "etc/gmt0" => "utc"
-        _ => ""
+    let alias = if low.starts_with("america/argentina/") {
+        "argentina"
+    } else if low == "america/indiana/knox" || low == "america/indiana/tell_city" || low.starts_with("america/north_dakota/") {
+        "central"
+    } else if low.starts_with("america/indiana/") || low.starts_with("america/kentucky/") {
+        "eastern"
+    } else {
+        match low {
+            "asia/kolkata" | "asia/calcutta" => "india"
+            "asia/saigon" => "ho chi minh"
+            "asia/katmandu" => "kathmandu"
+            "asia/oral" => "almaty"
+            "europe/kiev" => "kyiv"
+            "europe/simferopol" => "moscow"
+            "america/boise" => "mountain"
+            "america/edmonton" => "calgary"
+            "america/winnipeg" => "winnipeg"
+            "america/bahia" => "salvador"
+            "america/noronha" => "fernando de noronha"
+            "pacific/norfolk" => "norfolk island"
+            "pacific/chatham" => "chatham islands"
+            "pacific/easter" => "easter island"
+            "pacific/kanton" | "pacific/enderbury" => "nukualofa"
+            "pacific/guadalcanal" => "honiara"
+            "pacific/efate" => "port vila"
+            "pacific/kwajalein" | "pacific/wake" => "majuro"
+            "pacific/wallis" => "wallis and futuna"
+            "pacific/chuuk" => "guam"
+            "pacific/pohnpei" | "pacific/kosrae" => "palikir"
+            "etc/utc" | "etc/gmt" | "etc/gmt+0" | "etc/gmt-0" | "etc/gmt0" => "utc"
+            _ => ""
+        }
     }
     if alias.len() > 0 {
         if dt_zone(alias) is .Some(z) { return .Some(dt_offset_at(z, now_s)) }
@@ -222,9 +246,37 @@ priv fn wx_iana_offset_at(tz_name: str, now_s: i64) -> Option<i64> {
         if hrs > 14 { return .None }
         return wx_valid_tz_offset(sign * hrs.to_i64() * 3600)
     }
-    let slash = (try std.text.rfind(low, "/")).ok() ?? return .None
-    let leaf = std.text.replace(low[(slash + 1)..low.len()].clone(), "_", " ")
-    if dt_zone(leaf) is .Some(z) { .Some(dt_offset_at(z, now_s)) } else { .None }
+    let parts = std.text.split(low, "/")
+    if parts.len() < 2 { return .None }
+    let area = parts[0].clone()
+    let leaf = std.text.replace(parts[parts.len() - 1].clone(), "_", " ")
+    if parts.len() >= 3 {
+        let sub = std.text.replace(parts[parts.len() - 2].clone(), "_", " ")
+        if dt_zone("$leaf, $sub") is .Some(z) && wx_iana_area_allows(area, z.std_offset_s) {
+            return .Some(dt_offset_at(z, now_s))
+        }
+    }
+    if dt_zone(leaf) is .Some(z) && wx_iana_area_allows(area, z.std_offset_s) {
+        .Some(dt_offset_at(z, now_s))
+    } else {
+        .None
+    }
+}
+
+/// Reject bare IANA leaf matches whose standard offset lies outside the IANA area's range
+/// (for example a `Pacific/*` zone matching an eastern US namesake).
+priv fn wx_iana_area_allows(area: str, std_offset_s: i64) -> bool {
+    match area {
+        "america" => std_offset_s >= -10 * 3600 && std_offset_s <= 0
+        "europe" => std_offset_s >= -3600 && std_offset_s <= 4 * 3600
+        "africa" => std_offset_s >= -3600 && std_offset_s <= 3 * 3600
+        "asia" => std_offset_s >= 2 * 3600 && std_offset_s <= 12 * 3600
+        "australia" => std_offset_s >= 8 * 3600 && std_offset_s <= 11 * 3600
+        "pacific" => std_offset_s <= -6 * 3600 || std_offset_s >= 9 * 3600
+        "indian" => std_offset_s >= 3 * 3600 && std_offset_s <= 7 * 3600
+        "atlantic" => std_offset_s >= -4 * 3600 && std_offset_s <= 0
+        _ => true
+    }
 }
 
 /// Match a comma-separated place label (e.g. `Tokyo, Japan`, `Paris, Texas`) against `dt_zone`,
@@ -316,6 +368,7 @@ priv fn weather_net_begin(mut wx: WeatherNetState, city: str, flags: u64, now_s:
     let reuse = (flags & WX_BACKGROUND) != 0 && city.len() == 0
     wx.active = false
     wx.phase = WxPhase.Idle
+    wx.loc_seq = 0
     wx.seq = wx.seq + 1
     if reuse && !wx_valid_location(wx.auto_lat, wx.auto_lon) { return .None }
     let city_arg = if city.len() == 0 && !reuse && wx.env_location.len() > 0 {
@@ -345,8 +398,12 @@ priv fn weather_net_begin(mut wx: WeatherNetState, city: str, flags: u64, now_s:
         wx.phase = WxPhase.GeoPrimary
         return .Some(wx_spec_geo_openmeteo(query))
     }
+    if (flags & WX_NO_IP_GEO) != 0 {
+        wx.active = false
+        return .None
+    }
     wx.phase = WxPhase.IpPrimary
-    .Some(wx_spec_ip_ipwho())
+    .Some(wx_spec_ip_geojs())
 }
 
 /// Pure initiation of a direct-coordinate forecast fetch (skips `GeoPrimary`/`GeoFallback`).
@@ -356,6 +413,7 @@ priv fn weather_net_begin_place(mut wx: WeatherNetState, city: str, lat: f64, lo
     if trimmed.len() == 0 { return .None }
     wx.active = false
     wx.phase = WxPhase.Idle
+    wx.loc_seq = 0
     wx.seq = wx.seq + 1
     wx.imperial = (flags & WX_IMPERIAL) != 0
     wx.save_auto = false
@@ -406,20 +464,20 @@ priv fn weather_net_step(mut wx: WeatherNetState, seq: u64, ev: HttpEvent, now_s
         }
         WxPhase.IpPrimary => {
             let loc_opt: Option<WxLocation> = match body_opt {
-                .Some(raw) => wx_parse_ip_geo(raw, true)
+                .Some(raw) => wx_parse_ip_geo(raw, false)
                 .None => Option<WxLocation>.None
             }
             match loc_opt {
                 .Some(loc) => wx_start_forecast_step(mut wx, loc, now_s)
                 .None => {
                     wx.phase = WxPhase.IpFallback
-                    WxStep.Send { spec: wx_spec_ip_geojs(), on_send_fail: WX_ERR_LOCATION }
+                    WxStep.Send { spec: wx_spec_ip_ipwho(), on_send_fail: WX_ERR_LOCATION }
                 }
             }
         }
         WxPhase.IpFallback => {
             let loc_opt: Option<WxLocation> = match body_opt {
-                .Some(raw) => wx_parse_ip_geo(raw, false)
+                .Some(raw) => wx_parse_ip_geo(raw, true)
                 .None => Option<WxLocation>.None
             }
             match loc_opt {
@@ -470,6 +528,7 @@ priv fn weather_net_step(mut wx: WeatherNetState, seq: u64, ev: HttpEvent, now_s
                 .None => wx_finish_err(mut wx, WX_ERR_SERVICE)
             }
         }
+        WxPhase.Locating => WxStep.Ignore
         WxPhase.Idle => {
             wx.active = false
             WxStep.Ignore
@@ -488,6 +547,7 @@ priv fn wx_clone_state(wx: WeatherNetState) -> WeatherNetState {
         om_cooldown_until: wx.om_cooldown_until,
         seq: wx.seq,
         req_id: wx.req_id,
+        loc_seq: wx.loc_seq,
         active: wx.active,
         phase: wx.phase,
         imperial: wx.imperial,
@@ -567,6 +627,44 @@ priv fn weather_net_request_place(mut http: HttpRouter, host: HostHandle, city: 
     let next_wx = wx_clone_state(http.wx)
     let spec = weather_net_begin_place(mut next_wx, city, lat, lon, label, flags, now_s) ?? return false
     wx_net_commit(mut http, host, move next_wx, spec)
+}
+
+/// Clear cached automatic-location coordinates (e.g. after Core Location access is revoked).
+priv fn weather_net_clear_auto(mut wx: WeatherNetState) {
+    wx.auto_lat = 0.0
+    wx.auto_lon = 0.0
+    wx.auto_label = ""
+    wx.auto_tz_name = ""
+    wx.auto_tz_offset_s = .None
+}
+
+/// Enter `WxPhase.Locating` for a pending macOS Core Location one-shot request tagged with `loc_seq`.
+priv fn weather_net_begin_location(mut wx: WeatherNetState, flags: u64, loc_seq: u64) {
+    wx.seq = wx.seq + 1
+    wx.req_id = 0
+    wx.loc_seq = loc_seq
+    wx.active = true
+    wx.phase = WxPhase.Locating
+    wx.imperial = (flags & WX_IMPERIAL) != 0
+    wx.save_auto = true
+    wx.city_arg = ""
+    wx.lat = 0.0
+    wx.lon = 0.0
+    wx.label = "Current Location"
+    wx.tz_name = ""
+    wx.tz_offset_s = .None
+}
+
+/// Feed a rounded Core Location fix into `wx_enter_forecast` as an automatic location.
+/// Returns `.Some(err_tsv)` only if submitting the forecast HTTP request fails synchronously.
+priv fn weather_net_on_location_fix(mut http: HttpRouter, host: HostHandle, loc: WxLocation, now_s: i64) -> Option<str> needs { Http } {
+    match wx_start_forecast_step(mut http.wx, loc, now_s) {
+        WxStep.Send { spec, on_send_fail } => {
+            if wx_net_send(mut http, host, spec) { .None } else { .Some(on_send_fail) }
+        }
+        WxStep.Done { record } => .Some(record)
+        WxStep.Ignore => .None
+    }
 }
 
 /// Handle one routed HTTP event for `HttpOwner.Weather { seq }`, launching the next fallback hop

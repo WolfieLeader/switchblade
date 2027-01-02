@@ -4,14 +4,36 @@
 
 A small, sharp launcher for macOS, Windows and Linux, written in [Blood](https://github.com/anomalyco/blood). Press a key to open apps, find files, search your clipboard and get quick answers.
 
-[Try it in your browser](https://anoma.ly/switchblade/), no install needed.
+[Try it in your browser](https://anoma.ly/switchblade/) · [Download the 18-second tour (MP4)](docs/tour.mp4?raw=true)
+
+[![Switchblade demo: search for apps, open Actions, browse clipboard history, explore disk usage, check the weather and see upcoming events](docs/tour.webp)](https://anoma.ly/switchblade/)
+
+<details>
+<summary>Screenshots</summary>
+
+<table>
+  <tr>
+    <td width="50%"><strong>Search</strong><br><img src="site/assets/search.webp" alt="Pinned apps and suggestions"></td>
+    <td width="50%"><strong>Actions</strong><br><img src="site/assets/actions.webp" alt="Actions for Notes"></td>
+  </tr>
+  <tr>
+    <td><strong>Clipboard</strong><br><img src="site/assets/clipboard.webp" alt="Clipboard history with a code preview"></td>
+    <td><strong>Storage</strong><br><img src="site/assets/storage.webp" alt="Disk usage by folder"></td>
+  </tr>
+  <tr>
+    <td><strong>Weather</strong><br><img src="site/assets/weather.webp" alt="San Francisco forecast"></td>
+    <td><strong>Schedule</strong><br><img src="site/assets/schedule.webp" alt="Upcoming events and meeting links"></td>
+  </tr>
+</table>
+
+</details>
 
 ## Download
 
 | Platform | |
 | --- | --- |
 | **macOS 15+**, Apple Silicon | [Disk image](https://anoma.ly/release/switchblade/desktop/stable/macos-arm64-dmg) · [Zip](https://anoma.ly/release/switchblade/desktop/stable/macos-arm64) |
-| **Windows 11 x64** | [Installer](https://anoma.ly/release/switchblade/desktop/stable/windows-x64-setup) · [Zip](https://anoma.ly/release/switchblade/desktop/stable/windows-x64-zip) |
+| **Windows 11 x64** (Windows 10 21H2 / build 19044+ best-effort) | [Installer](https://anoma.ly/release/switchblade/desktop/stable/windows-x64-setup) · [Zip](https://anoma.ly/release/switchblade/desktop/stable/windows-x64-zip) |
 | **Linux x64**, Wayland or X11 | [AppImage](https://anoma.ly/release/switchblade/desktop/stable/linux-x64-appimage) · [DEB](https://anoma.ly/release/switchblade/desktop/stable/linux-x64-deb) · [RPM](https://anoma.ly/release/switchblade/desktop/stable/linux-x64-rpm) · [AUR](https://aur.archlinux.org/packages/switchblade-bin) · [Executable](https://anoma.ly/release/switchblade/desktop/stable/linux-x64) |
 
 Or install with a package manager:
@@ -23,10 +45,16 @@ yay -S switchblade-bin                          # Arch Linux (AUR)
 
 The Mac app is signed and notarized, the Windows builds are Authenticode-signed, and both update themselves.
 
-Linux needs glibc 2.38 or newer (`getconf GNU_LIBC_VERSION`). Make the AppImage or executable runnable with `chmod +x` and start `switchblade --background`. The built-in Summon Hotkey defaults to `Alt+Space` on X11 and on Wayland compositors whose `GlobalShortcuts` portal assigns keys (configurable in onboarding and Settings › Hotkeys). On Hyprland, the portal registers the shortcut without assigning a key, so add a bind in your Hyprland config for `switchblade --toggle` (or bind the `global` dispatcher to `switchblade:sb-1`); on compositors without the portal, bind a shortcut to `switchblade --toggle`.
+Linux needs glibc 2.38 or newer (`getconf GNU_LIBC_VERSION`). Make the AppImage or executable runnable with `chmod +x` and start `switchblade --background`. The built-in Summon Hotkey defaults to `Alt+Space` on X11 and on Wayland compositors whose `GlobalShortcuts` portal assigns keys (configurable in onboarding and Settings › Hotkeys). On GNOME Wayland, the portal needs a matching `.desktop` entry: the DEB, RPM and AUR packages install `switchblade.desktop`, while standalone and AppImage installs need `~/.local/share/applications/switchblade.desktop` (with `Exec=/path/to/switchblade --background`, and, if your portal requires a systemd app scope, starting via a regular-file `~/.config/autostart/switchblade.desktop` or `systemd-run --user --scope --unit=app-switchblade -- /path/to/switchblade --background`), then accept GNOME’s shortcut prompt; otherwise bind `switchblade --toggle` in GNOME Settings. On Hyprland, the portal registers the shortcut without assigning a key, so add a bind in your Hyprland config for `switchblade --toggle` (or bind the `global` dispatcher to `switchblade:sb-1`); on compositors without the portal, bind a shortcut to `switchblade --toggle`.
 
 
 ## What’s inside
+
+| Calculator and Weather | Storage |
+| --- | --- |
+| [![Calculate 18 × 24 and open the forecast](docs/demo/quick.webp)](docs/demo/switchblade.mp4) | [![Open Storage and explore the Library folder by size](docs/demo/storage.webp)](docs/demo/storage.mp4) |
+
+Both previews use sample data. Select either preview for the MP4.
 
 - **Search:** apps, files, settings and commands, ranked by what you use most.
 - **Answers:** type `20% off 150`, `72 F to C` or `3pm pst in est` and press Return to copy the result.
@@ -35,7 +63,7 @@ Linux needs glibc 2.38 or newer (`getconf GNU_LIBC_VERSION`). Make the AppImage 
 - **Storage and Uninstall** (macOS): see what fills your disk, and remove apps with the files they leave behind.
 - **Everyday tools:** emoji, snippets, Quicklinks, translation, weather and timers.
 - **Extensions:** add commands with a text file, or write sandboxed WebAssembly plugins in Blood.
-- **Command line:** script the launcher with `switchblade ctl`, or connect an agent with `switchblade mcp`.
+- **Command line:** script the launcher with `switchblade <command>`, or connect an agent with `switchblade mcp`.
 
 > [!WARNING]
 > Uninstall normally moves apps to the Trash, but Homebrew removals are permanent. The optional Deep Clean runs Homebrew’s `--zap`, which can also delete data that isn’t on the list you reviewed.
@@ -62,7 +90,7 @@ cd switchblade
 ./scripts/build-linux.sh   # builds .build/switchblade
 ```
 
-**Windows 11 x64**, from Git Bash with LLVM, the MSVC Build Tools and the Windows SDK:
+**Windows 11 x64** (Windows 10 21H2 / build 19044+ best-effort), from Git Bash with LLVM, the MSVC Build Tools and the Windows SDK:
 
 ```sh
 ./scripts/install-toolchain.sh windows-x86_64

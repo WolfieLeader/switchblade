@@ -4,6 +4,8 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <IOKit/hidsystem/IOHIDEventSystemClient.h>
 #import <IOKit/hidsystem/IOHIDServiceClient.h>
+#import <IOKit/IOKitLib.h>
+#import <IOKit/hid/IOHIDKeys.h>
 #import <IOKit/hidsystem/IOHIDLib.h>
 #include "summon_keys_core.h"
 #include "shortcut_mac.h"
@@ -13,12 +15,12 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-static NSArray *current, *second;
+static NSArray *current, *second, *third, *fourth;
 static bool keyboard = true, acceptWrites = true, listening = true, trusted = true, tap = true, onConsole = true;
 static bool armed, shiftOn, blockRead, stallChild, stallGuard, killed;
 static int attempts, fallbacks, clients, guards;
 static uint32_t quickPress;
-static dispatch_semaphore_t blocked, resume;
+static dispatch_semaphore_t blocked, resume, writeSignal;
 static NSString *marker, *apply, *restore;
 
 static IOHIDEventSystemClientRef fakeClient(void) {
@@ -27,21 +29,36 @@ static IOHIDEventSystemClientRef fakeClient(void) {
     return (IOHIDEventSystemClientRef)CFRetain(CFSTR("client"));
 }
 
+static NSArray *__strong *fakeSlot(IOHIDServiceClientRef svc) {
+    id name = (__bridge id)svc;
+    if ([name isEqual:@"second"]) return &second;
+    if ([name isEqual:@"third"]) return &third;
+    if ([name isEqual:@"fourth"]) return &fourth;
+    return &current;
+}
+
+static NSArray *fakeServices(void) {
+    if (!keyboard) return @[];
+    NSMutableArray *out = [NSMutableArray arrayWithObject:@"first"];
+    if (second) [out addObject:@"second"];
+    if (third) [out addObject:@"third"];
+    if (fourth) [out addObject:@"fourth"];
+    return out;
+}
+
 static CFTypeRef fakeRead(IOHIDServiceClientRef svc) {
     if (blockRead) {
         blockRead = false;
         dispatch_semaphore_signal(blocked);
         assert(dispatch_semaphore_wait(resume, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
     }
-    return CFBridgingRetain([(__bridge id)svc isEqual:@"second"] ? second : current);
+    return CFBridgingRetain(*fakeSlot(svc));
 }
 
 static Boolean fakeWrite(IOHIDServiceClientRef svc, CFArrayRef value) {
     attempts++;
-    if (acceptWrites) {
-        if ([(__bridge id)svc isEqual:@"second"]) second = [(__bridge NSArray *)value copy];
-        else current = [(__bridge NSArray *)value copy];
-    }
+    if (acceptWrites) *fakeSlot(svc) = [(__bridge NSArray *)value copy];
+    if (writeSignal) dispatch_semaphore_signal(writeSignal);
     // Report success even if the actual service ignored the request.
     return true;
 }
@@ -80,13 +97,64 @@ static pid_t fakeWait(pid_t pid, int *status, int opts) {
     return killed ? pid : 0;
 }
 
+static int portsCreated, portsDestroyed, iterNextCount, liveObjects, matchAdds;
+static io_object_t nextFakeObj = 100;
+static io_iterator_t lastIter = IO_OBJECT_NULL;
+static IOServiceMatchingCallback lastMatchCb;
+static void *lastMatchRefcon;
+static dispatch_queue_t lastPortQueue;
+static NSDictionary *lastMatching;
+static NSNotificationCenter *fakeCenter;
+
+static IONotificationPortRef fakePortCreate(mach_port_t mainPort) {
+    (void)mainPort;
+    portsCreated++;
+    return (IONotificationPortRef)(uintptr_t)(0x5000 + portsCreated);
+}
+
+static void fakePortSetQueue(IONotificationPortRef port, dispatch_queue_t queue) {
+    assert(port && queue); lastPortQueue = queue;
+}
+static void fakePortDestroy(IONotificationPortRef port) {
+    assert(port); portsDestroyed++; lastPortQueue = nil;
+}
+
+static kern_return_t fakeAddMatching(IONotificationPortRef port, const io_name_t type, CFDictionaryRef matching,
+                                     IOServiceMatchingCallback cb, void *refcon, io_iterator_t *outIter) {
+    assert(port != NULL && strcmp(type, kIOFirstMatchNotification) == 0 && matching != NULL && cb != NULL);
+    lastMatching = [(__bridge NSDictionary *)matching copy];
+    CFRelease(matching);
+    matchAdds++;
+    lastMatchCb = cb;
+    lastMatchRefcon = refcon;
+    lastIter = nextFakeObj++;
+    liveObjects++;
+    *outIter = lastIter;
+    return KERN_SUCCESS;
+}
+
+static io_object_t fakeIterNext(io_iterator_t iter) {
+    assert(iter == lastIter && iter != IO_OBJECT_NULL);
+    if (iterNextCount <= 0) return IO_OBJECT_NULL;
+    iterNextCount--;
+    liveObjects++;
+    return nextFakeObj++;
+}
+
+static kern_return_t fakeObjectRelease(io_object_t obj) {
+    assert(obj != IO_OBJECT_NULL && liveObjects > 0);
+    liveObjects--;
+    if (obj == lastIter) lastIter = IO_OBJECT_NULL;
+    return KERN_SUCCESS;
+}
+
 // Drive deadlines deterministically without sleeping the test runner.
 static uint64_t now = 10 * NSEC_PER_SEC;
 #define clock_gettime_nsec_np(kind) now
 #define usleep(us) ((void)(now += (us) * 1000ULL))
 #define AXIsProcessTrusted() trusted
 #define IOHIDEventSystemClientCreateSimpleClient(allocator) fakeClient()
-#define IOHIDEventSystemClientCopyServices(client) ((void)(client), CFBridgingRetain(!keyboard ? @[] : second ? (@[@"first", @"second"]) : @[@"first"]))
+#define IOHIDEventSystemClientCopyServices(client) ((void)(client), CFBridgingRetain(fakeServices()))
 #define IOHIDServiceClientConformsTo(svc, page, usage) ((void)(svc), true)
 #define IOHIDServiceClientCopyProperty(svc, key) fakeRead(svc)
 #define IOHIDServiceClientSetProperty(svc, key, value) fakeWrite(svc, value)
@@ -94,6 +162,34 @@ static uint64_t now = 10 * NSEC_PER_SEC;
 #define posix_spawn(pid, path, actions, attr, args, env) ((void)(args), fakeSpawn(pid, path))
 #define kill(pid, sig) fakeKill(pid, sig)
 #define waitpid(pid, status, opts) fakeWait(pid, status, opts)
+#define IONotificationPortCreate(port) fakePortCreate(port)
+#define IONotificationPortSetDispatchQueue(port, q) fakePortSetQueue(port, q)
+#define IONotificationPortDestroy(port) fakePortDestroy(port)
+#define IOServiceAddMatchingNotification(p, t, m, cb, rc, it) fakeAddMatching(p, t, m, cb, rc, it)
+static bool fakeCapsLockOn = false;
+static int capsLockGets = 0, capsLockSets = 0;
+static io_service_t fakeGetMatchingService(mach_port_t p, CFDictionaryRef m) {
+    (void)p; if (m) CFRelease(m); liveObjects++; return nextFakeObj++;
+}
+static kern_return_t fakeServiceOpen(io_service_t s, task_port_t t, uint32_t ty, io_connect_t *c) {
+    (void)s; (void)t; (void)ty; *c = 0x77; return KERN_SUCCESS;
+}
+static kern_return_t fakeGetModLock(io_connect_t c, int sel, bool *state) {
+    assert(c == 0x77 && sel == kIOHIDCapsLockState); capsLockGets++; *state = fakeCapsLockOn; return KERN_SUCCESS;
+}
+static kern_return_t fakeSetModLock(io_connect_t c, int sel, bool state) {
+    assert(c == 0x77 && sel == kIOHIDCapsLockState); capsLockSets++; fakeCapsLockOn = state; return KERN_SUCCESS;
+}
+#define IOServiceGetMatchingService(p, m) fakeGetMatchingService(p, m)
+#define IOServiceOpen(s, t, ty, c) fakeServiceOpen(s, t, ty, c)
+#define IOServiceClose(c) ((void)(c), KERN_SUCCESS)
+#define IOHIDGetModifierLockState(c, sel, st) fakeGetModLock(c, sel, st)
+#define IOHIDSetModifierLockState(c, sel, st) fakeSetModLock(c, sel, st)
+#define IOIteratorNext(it) fakeIterNext(it)
+#define IOObjectRelease(obj) fakeObjectRelease(obj)
+#define HK_WATCH_RETRY_NS (20ULL * NSEC_PER_MSEC)
+#define HK_WATCH_RETRY_LEEWAY_NS (2ULL * NSEC_PER_MSEC)
+#define HK_WATCH_CENTER fakeCenter
 #include "hyperkey_mac.m"
 
 bool switchblade_desktop_is_headless(void) { return false; }
@@ -143,8 +239,12 @@ static bool marked(void) { return [NSFileManager.defaultManager fileExistsAtPath
 // In-memory events only. Exercise each real HID mapping and both tap representations
 // of F18, through the exact panel conversion and the modifier bits registered on save.
 static void test_recorder(void) {
-    uint64_t usages[] = { 0x700000039, 0x7000000E7, 0x7000000E6 };
-    for (unsigned key = 0; key < 3; key++) {
+    uint64_t usages[] = { 0x700000039, 0x7000000E7, 0x7000000E6, 0x7000000E5, 0x7000000E0, 0x7000000E4, 0x7000000E3, 0x7000000E2, 0x7000000E1 };
+    assert(hk_source(9) == nil);
+    NSArray *f1Map = @[@{ @"HIDKeyboardModifierMappingSrc": @0x70000003A,
+                          @"HIDKeyboardModifierMappingDst": @0x70000006D }];
+    assert(!hk_matches(f1Map, @[], 3) && !hk_replaceable(f1Map, @[]));
+    for (unsigned key = 0; key < 9; key++) {
         NSArray *map = @[@{ @"HIDKeyboardModifierMappingSrc": @(usages[key]),
                              @"HIDKeyboardModifierMappingDst": @0x70000006D }];
         assert(hk_matches(map, @[], key));
@@ -206,12 +306,29 @@ static void test_options_and_hardware(void) {
     assert([baseline() isEqual:hk_decode(restore)]);
     assert(finish(17, right, restore) == SWITCHBLADE_HYPERKEY_ACTIVE && [current isEqual:hk_decode(right)]);
     assert(guards == 1);
+    // Switch to Right Shift (key 3, 0x7000000E5) and toggle Include Shift without rewriting HID.
+    NSString *rshift = @"{\"UserKeyMapping\":[{\"HIDKeyboardModifierMappingSrc\":0x700000039,\"HIDKeyboardModifierMappingDst\":0x700000029},{\"HIDKeyboardModifierMappingSrc\":0x7000000E5,\"HIDKeyboardModifierMappingDst\":0x70000006D}]}";
+    uint64_t rshiftCfg = SWITCHBLADE_HYPERKEY_ON | (3uLL << 4);
+    assert(finish(rshiftCfg, nil, nil) == SWITCHBLADE_HYPERKEY_READY);
+    assert(finish(rshiftCfg, rshift, restore) == SWITCHBLADE_HYPERKEY_ACTIVE && [current isEqual:hk_decode(rshift)] && !shiftOn);
+    int rshiftWrites = attempts;
+    assert(finish(rshiftCfg | SWITCHBLADE_HYPERKEY_SHIFT, nil, nil) == SWITCHBLADE_HYPERKEY_ACTIVE && shiftOn && attempts == rshiftWrites);
+    assert(finish(rshiftCfg, nil, nil) == SWITCHBLADE_HYPERKEY_ACTIVE && !shiftOn && attempts == rshiftWrites);
+    // Switch to Left Ctrl (key 4, 0x7000000E0) and Left Shift (key 8, 0x7000000E1): stays clear of POLL (bit 8).
+    NSString *lctrl = @"{\"UserKeyMapping\":[{\"HIDKeyboardModifierMappingSrc\":0x700000039,\"HIDKeyboardModifierMappingDst\":0x700000029},{\"HIDKeyboardModifierMappingSrc\":0x7000000E0,\"HIDKeyboardModifierMappingDst\":0x70000006D}]}";
+    uint64_t lctrlCfg = SWITCHBLADE_HYPERKEY_ON | (4uLL << 4);
+    assert(finish(lctrlCfg, nil, nil) == SWITCHBLADE_HYPERKEY_READY && finish(lctrlCfg, lctrl, restore) == SWITCHBLADE_HYPERKEY_ACTIVE && [current isEqual:hk_decode(lctrl)]);
+    NSString *lshift = @"{\"UserKeyMapping\":[{\"HIDKeyboardModifierMappingSrc\":0x700000039,\"HIDKeyboardModifierMappingDst\":0x700000029},{\"HIDKeyboardModifierMappingSrc\":0x7000000E1,\"HIDKeyboardModifierMappingDst\":0x70000006D}]}";
+    uint64_t lshiftCfg = SWITCHBLADE_HYPERKEY_ON | (8uLL << 4);
+    assert(finish(lshiftCfg, nil, nil) == SWITCHBLADE_HYPERKEY_READY && finish(lshiftCfg, lshift, restore) == SWITCHBLADE_HYPERKEY_ACTIVE && [current isEqual:hk_decode(lshift)]);
+    assert(finish(rshiftCfg, rshift, restore) == SWITCHBLADE_HYPERKEY_ACTIVE && [current isEqual:hk_decode(rshift)]);
+    assert(guards == 1);
     // A fresh keyboard has no map; recheck must inspect it as well as the first.
     second = @[];
     g_hk_next_check = 0;
-    (void)pollStatus(17);
+    (void)pollStatus(rshiftCfg);
     drain();
-    assert(pollStatus(17) == SWITCHBLADE_HYPERKEY_ACTIVE && [second isEqual:current]);
+    assert(pollStatus(rshiftCfg) == SWITCHBLADE_HYPERKEY_ACTIVE && [second isEqual:current]);
     assert(finish(0, nil, nil) == 0 && [second isEqual:hk_decode(restore)] && !armed && !marked());
     assert(killed); // a guard that ignores both TERM signals cannot wedge disable
     stallGuard = false;
@@ -292,6 +409,126 @@ static void test_distinct_keyboard_maps(void) {
     assert(finish(0, nil, nil) == 0 && !marked());
 }
 
+static NSDictionary *hkPair(uint64_t src, uint64_t dst) {
+    return @{ @"HIDKeyboardModifierMappingSrc": @(src), @"HIDKeyboardModifierMappingDst": @(dst) };
+}
+
+static void test_reordered_keyboard_maps(void) {
+    // Helper edge cases: nil, empty, mismatches, duplicate Src, and malformed entries.
+    assert(!hk_maps_equal(nil, nil) && !hk_maps_equal(nil, @[]) && !hk_maps_equal(@[], nil));
+    assert(hk_maps_equal(@[], @[]));
+    NSArray *ab = @[hkPair(0x700000080, 0x70000006E), hkPair(0xC000000E9, 0x70000006E)];
+    NSArray *ba = @[hkPair(0xC000000E9, 0x70000006E), hkPair(0x700000080, 0x70000006E)];
+    assert(hk_maps_equal(ab, ba));
+    assert(!hk_maps_equal(ab, @[hkPair(0xC000000E9, 0x70000006E), hkPair(0x700000080, 0x70000006C)]));
+    assert(!hk_maps_equal(ab, @[hkPair(0xC000000EA, 0x70000006E), hkPair(0x700000080, 0x70000006E)]));
+    assert(!hk_maps_equal(ab, @[hkPair(0x700000080, 0x70000006E)]));
+
+    NSArray *dup1 = @[hkPair(0x700000039, 0x700000029), hkPair(0x700000039, 0x7000000E0)];
+    NSArray *dup2 = @[hkPair(0x700000039, 0x7000000E0), hkPair(0x700000039, 0x700000029)];
+    assert(hk_maps_equal(dup1, [dup1 copy]));
+    assert(!hk_maps_equal(dup1, dup2));
+    NSArray *dup3a = @[hkPair(0x700000080, 0x70000006E), dup1[0], dup1[1]];
+    NSArray *dup3b = @[dup1[0], dup1[1], hkPair(0x700000080, 0x70000006E)];
+    assert(!hk_maps_equal(dup3a, dup3b));
+
+    NSDictionary *extra = @{ @"HIDKeyboardModifierMappingSrc": @1, @"HIDKeyboardModifierMappingDst": @2, @"Extra": @3 };
+    assert(hk_maps_equal(@[extra, hkPair(4, 5)], @[extra, hkPair(4, 5)]));
+    assert(!hk_maps_equal(@[extra, hkPair(4, 5)], @[hkPair(4, 5), extra]));
+    NSDictionary *boolEntry = @{ @"HIDKeyboardModifierMappingSrc": @YES, @"HIDKeyboardModifierMappingDst": @2 };
+    assert(!hk_maps_equal(@[hkPair(4, 5), hkPair(1, 2)], @[boolEntry, hkPair(4, 5)]));
+    NSDictionary *strEntry = @{ @"HIDKeyboardModifierMappingSrc": @"1", @"HIDKeyboardModifierMappingDst": @2 };
+    assert(!hk_maps_equal(@[strEntry, hkPair(4, 5)], @[hkPair(4, 5), strEntry]));
+
+    // Four HID keyboard services with the same 12 unique-Src entries in two orders
+    // (Volume Up -> F19 at positions 2 and 7 on built-in, 11 and 12 on externals).
+    NSDictionary *volUpA = hkPair(0x700000080, 0x70000006E);
+    NSDictionary *volUpB = hkPair(0xC000000E9, 0x70000006E);
+    NSArray *other10 = @[
+        hkPair(0x70000007F, 0x700000069), hkPair(0x700000081, 0x70000006A),
+        hkPair(0xC000000E2, 0x700000069), hkPair(0xC000000EA, 0x70000006A),
+        hkPair(0xC0000006F, 0x70000006B), hkPair(0xC00000070, 0x70000006C),
+        hkPair(0xFF0100000020, 0x70000006B), hkPair(0xFF0100000021, 0x70000006C),
+        hkPair(0x700000068, 0x700000068), hkPair(0x700000035, 0x700000064),
+    ];
+    NSMutableArray *builtIn = [other10 mutableCopy];
+    [builtIn insertObject:volUpA atIndex:1];
+    [builtIn insertObject:volUpB atIndex:6];
+    NSArray *external = [other10 arrayByAddingObjectsFromArray:@[volUpA, volUpB]];
+    assert(builtIn.count == 12 && external.count == 12 && ![builtIn isEqual:external]);
+
+    current = [builtIn copy];
+    second = [external copy];
+    third = [external copy];
+    fourth = [external copy];
+    __block NSArray *common = nil;
+    dispatch_async(hk_queue(), ^{ common = hk_current(); });
+    drain();
+    assert([common isEqual:builtIn]);
+
+    int fbBefore = fallbacks;
+    assert(finish(1, nil, nil) == SWITCHBLADE_HYPERKEY_READY && [baseline() isEqual:builtIn]);
+    NSString *twelveRestore = hk_encode(builtIn);
+    NSDictionary *capsF18 = hkPair(0x700000039, 0x70000006D);
+    NSArray *builtInApplied = [builtIn arrayByAddingObject:capsF18];
+    NSString *twelveApply = hk_encode(builtInApplied);
+    assert(twelveRestore && twelveApply);
+
+    // Service enumeration order can also flip between prepare and apply.
+    current = [external copy];
+    second = [builtIn copy];
+    assert(finish(1, twelveApply, twelveRestore) == SWITCHBLADE_HYPERKEY_ACTIVE && armed && marked());
+    assert(fallbacks == fbBefore);
+    for (NSArray *svc in @[current, second, third, fourth]) assert([svc isEqual:builtInApplied]);
+
+    // Reordered applied maps stay active, replaceable, and trigger no needless writes.
+    NSArray *externalApplied = [@[capsF18] arrayByAddingObjectsFromArray:external];
+    assert(hk_replaceable(externalApplied, builtIn));
+    second = [externalApplied copy];
+    third = [externalApplied copy];
+    fourth = [externalApplied copy];
+    int writesBefore = attempts;
+    g_hk_next_check = 0;
+    (void)pollStatus(1);
+    drain();
+    assert(pollStatus(1) == SWITCHBLADE_HYPERKEY_ACTIVE && armed && attempts == writesBefore);
+
+    // Hotplugging an empty service repairs only that service while reordered peers pass readback.
+    third = @[];
+    g_hk_next_check = 0;
+    (void)pollStatus(1);
+    drain();
+    assert(pollStatus(1) == SWITCHBLADE_HYPERKEY_ACTIVE && attempts == writesBefore + 1);
+    assert([second isEqual:externalApplied] && [third isEqual:builtInApplied] && [fourth isEqual:externalApplied]);
+    assert(fallbacks == fbBefore);
+
+    // Restore succeeds cleanly across reordered applied maps and skips an already-restored peer.
+    fourth = [external copy];
+    writesBefore = attempts;
+    assert(finish(0, nil, nil) == 0 && !armed && !marked() && fallbacks == fbBefore);
+    assert(attempts == writesBefore + 3);
+    assert([current isEqual:builtIn] && [second isEqual:builtIn] && [third isEqual:builtIn] && [fourth isEqual:external]);
+
+    // Coordinator still rejects genuine mismatches and reordered duplicate Src entries.
+    third = fourth = nil;
+    current = ab;
+    second = @[hkPair(0xC000000E9, 0x70000006E), hkPair(0x700000080, 0x70000006C)];
+    assert(finish(1, nil, nil) == SWITCHBLADE_HYPERKEY_FAILED && !armed && !marked());
+    second = @[hkPair(0xC000000EA, 0x70000006E), hkPair(0x700000080, 0x70000006E)];
+    assert(finish(1, nil, nil) == SWITCHBLADE_HYPERKEY_FAILED && !armed && !marked());
+    second = @[hkPair(0x700000080, 0x70000006E)];
+    assert(finish(1, nil, nil) == SWITCHBLADE_HYPERKEY_FAILED && !armed && !marked());
+    current = dup1;
+    second = dup2;
+    assert(finish(1, nil, nil) == SWITCHBLADE_HYPERKEY_FAILED && !armed && !marked());
+    second = [dup1 copy];
+    assert(finish(1, nil, nil) == SWITCHBLADE_HYPERKEY_READY && [baseline() isEqual:dup1]);
+    assert(finish(0, nil, nil) == 0 && !marked());
+
+    second = nil;
+    current = hk_decode(restore);
+}
+
 static void test_unrelated_external_remaps(void) {
     NSArray *isoSwap = @[
         @{@"HIDKeyboardModifierMappingSrc": @0x700000035, @"HIDKeyboardModifierMappingDst": @0x700000064},
@@ -338,6 +575,20 @@ static void test_unrelated_external_remaps(void) {
     current = hk_decode(restore);
     assert(finish(1, apply, restore) == SWITCHBLADE_HYPERKEY_ACTIVE && armed);
     current = [hk_decode(apply) arrayByAddingObjectsFromArray:isoSwap];
+    dispatch_sync(hk_queue(), ^{
+        g_hk_apply = g_hk_restore = nil;
+        hk_release();
+        armed = false;
+        atomic_store(&g_hk_consuming, false);
+    });
+    assert(finish(0, nil, nil) == 0 && !armed && !marked());
+    assert([current isEqual:[hk_decode(restore) arrayByAddingObjectsFromArray:isoSwap]]);
+
+    // Crash recovery also infers and restores a stale Left Ctrl (key 4) -> F18 mapping.
+    NSString *rshift = @"{\"UserKeyMapping\":[{\"HIDKeyboardModifierMappingSrc\":0x700000039,\"HIDKeyboardModifierMappingDst\":0x700000029},{\"HIDKeyboardModifierMappingSrc\":0x7000000E0,\"HIDKeyboardModifierMappingDst\":0x70000006D}]}";
+    current = hk_decode(restore);
+    assert(finish(SWITCHBLADE_HYPERKEY_ON | (4uLL << 4), rshift, restore) == SWITCHBLADE_HYPERKEY_ACTIVE && armed);
+    current = [hk_decode(rshift) arrayByAddingObjectsFromArray:isoSwap];
     dispatch_sync(hk_queue(), ^{
         g_hk_apply = g_hk_restore = nil;
         hk_release();
@@ -405,19 +656,134 @@ static void test_bounded_and_latest(void) {
     assert(finish(0, nil, nil) == 0);
 }
 
+static void runOnHk(void (^block)(void)) { dispatch_async(hk_queue(), block); drain(); }
+static void fireArrival(int count) { runOnHk(^{ iterNextCount = count; lastMatchCb(lastMatchRefcon, lastIter); }); }
+
+static void test_watch_repair_and_lifecycle(void) {
+    current = hk_decode(restore);
+    second = third = fourth = nil;
+    assert(!g_hk_watch_active && portsCreated == portsDestroyed && liveObjects == 0);
+    int addsBefore = matchAdds;
+
+    // Prepare (READY) and failed activation must not start the watcher.
+    assert(finish(1, nil, nil) == SWITCHBLADE_HYPERKEY_READY && !g_hk_watch_active && matchAdds == addsBefore);
+    trusted = false;
+    assert(finish(1, apply, restore) == SWITCHBLADE_HYPERKEY_NEEDS_AX && !g_hk_watch_active && matchAdds == addsBefore);
+    trusted = true;
+
+    // Activation registers keyboard IOHIDEventService matching and drains existing entries without extra writes.
+    iterNextCount = 2;
+    int writesBefore = attempts;
+    assert(finish(1, apply, restore) == SWITCHBLADE_HYPERKEY_ACTIVE && g_hk_watch_active);
+    assert(matchAdds == addsBefore + 1 && lastPortQueue == hk_queue() && iterNextCount == 0 && liveObjects == 1);
+    assert([lastMatching[@kIOProviderClassKey] isEqual:@"IOHIDEventService"]);
+    assert([lastMatching[@kIOHIDDeviceUsagePageKey] isEqual:@(kHIDPage_GenericDesktop)]);
+    assert([lastMatching[@kIOHIDDeviceUsageKey] isEqual:@(kHIDUsage_GD_Keyboard)]);
+    assert(g_hk_watch_wake_obs != nil && g_hk_watch_screens_obs != nil && attempts == writesBefore + 1);
+
+    // Option changes while active keep the single watcher registration.
+    assert(finish(7, nil, nil) == SWITCHBLADE_HYPERKEY_ACTIVE && matchAdds == addsBefore + 1);
+
+    // Empty iterator does not trigger a repair.
+    int clientsBefore = clients;
+    fireArrival(0);
+    assert(clients == clientsBefore && g_hk_watch_retry == nil);
+
+    // Immediate repair on arrival without advancing now or polling; drains multiple services once.
+    assert(g_hk_next_check > now);
+    second = @[];
+    writesBefore = attempts;
+    int guardsBefore = guards;
+    fireArrival(2);
+    assert(iterNextCount == 0 && liveObjects == 1 && attempts == writesBefore + 1 && guards == guardsBefore);
+    assert([second isEqual:hk_decode(apply)] && g_hk_watch_retry != nil);
+
+    // Bounded follow-up retry catches a keyboard appearing in IOHIDEventSystemClient after IOService match.
+    writeSignal = dispatch_semaphore_create(0);
+    writesBefore = attempts;
+    runOnHk(^{ iterNextCount = 1; lastMatchCb(lastMatchRefcon, lastIter); assert(attempts == writesBefore); third = @[]; });
+    assert(dispatch_semaphore_wait(writeSignal, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0);
+    drain();
+    assert([third isEqual:hk_decode(apply)] && attempts == writesBefore + 1 && g_hk_watch_retry == nil);
+    writeSignal = nil;
+
+    // Back-to-back wake notifications coalesce into one queued repair and one retry timer.
+    dispatch_semaphore_t hold = dispatch_semaphore_create(0), entered = dispatch_semaphore_create(0);
+    dispatch_async(hk_queue(), ^{
+        dispatch_semaphore_signal(entered);
+        assert(dispatch_semaphore_wait(hold, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0);
+    });
+    assert(dispatch_semaphore_wait(entered, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0);
+    clientsBefore = clients;
+    [fakeCenter postNotificationName:NSWorkspaceDidWakeNotification object:nil];
+    [fakeCenter postNotificationName:NSWorkspaceScreensDidWakeNotification object:nil];
+    dispatch_semaphore_signal(hold);
+    drain();
+    assert(clients == clientsBefore + 1 && g_hk_watch_retry != nil);
+
+    // Transient off-console or write failure skips teardown and clears g_hk_next_check for the next poll.
+    runOnHk(^{
+        onConsole = false;
+        int wb = attempts;
+        iterNextCount = 1; lastMatchCb(lastMatchRefcon, lastIter);
+        assert(attempts == wb && g_hk_next_check == 0 && armed);
+        onConsole = true; g_hk_next_check = now + 3 * NSEC_PER_SEC;
+        acceptWrites = false; fourth = @[];
+        iterNextCount = 1; lastMatchCb(lastMatchRefcon, lastIter);
+        assert(g_hk_next_check == 0 && armed && [fourth isEqual:@[]]);
+        acceptWrites = true; fourth = nil;
+    });
+
+    // Mid-switch (READY) does not write; switching to Right Cmd repairs only Right Cmd, not Caps Lock -> F18.
+    NSString *right = @"{\"UserKeyMapping\":[{\"HIDKeyboardModifierMappingSrc\":0x700000039,\"HIDKeyboardModifierMappingDst\":0x700000029},{\"HIDKeyboardModifierMappingSrc\":0x7000000E7,\"HIDKeyboardModifierMappingDst\":0x70000006D}]}";
+    assert(finish(17, nil, nil) == SWITCHBLADE_HYPERKEY_READY);
+    dispatch_sync(hk_queue(), ^{ fourth = @[]; });
+    writesBefore = attempts;
+    fireArrival(1);
+    assert(attempts == writesBefore && [fourth isEqual:@[]]);
+    dispatch_sync(hk_queue(), ^{ fourth = nil; });
+    assert(finish(17, right, restore) == SWITCHBLADE_HYPERKEY_ACTIVE && matchAdds == addsBefore + 1);
+    dispatch_sync(hk_queue(), ^{ fourth = @[]; });
+    fireArrival(1);
+    assert([fourth isEqual:hk_decode(right)]);
+
+    // Disabling cancels the pending retry, removes observers, releases iterator and destroys the port.
+    IOServiceMatchingCallback staleCb = lastMatchCb; void *staleRc = lastMatchRefcon; io_iterator_t staleIt = lastIter;
+    assert(g_hk_watch_retry != nil);
+    assert(finish(0, nil, nil) == 0 && !g_hk_watch_active && g_hk_watch_retry == nil);
+    assert(g_hk_watch_wake_obs == nil && g_hk_watch_screens_obs == nil && g_hk_watch_port == NULL);
+    assert(portsCreated == portsDestroyed && liveObjects == 0);
+    second = @[];
+    writesBefore = attempts;
+    [fakeCenter postNotificationName:NSWorkspaceDidWakeNotification object:nil];
+    dispatch_async(hk_queue(), ^{ staleCb(staleRc, staleIt); });
+    [NSThread sleepForTimeInterval:0.05];
+    drain();
+    assert(attempts == writesBefore && [second isEqual:@[]]);
+
+    // Shutdown also tears down the watcher cleanly.
+    second = third = fourth = nil;
+    assert(finish(1, apply, restore) == SWITCHBLADE_HYPERKEY_ACTIVE && g_hk_watch_active);
+    switchblade_hyperkey_shutdown();
+    assert(!g_hk_watch_active && portsCreated == portsDestroyed && liveObjects == 0 && !marked());
+}
+
 int main(void) {
     @autoreleasepool {
         NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
         marker = [dir stringByAppendingPathComponent:@"restore.json"];
         apply = @"{\"UserKeyMapping\":[{\"HIDKeyboardModifierMappingSrc\":0x700000039,\"HIDKeyboardModifierMappingDst\":0x70000006D}]}";
         restore = @"{\"UserKeyMapping\":[{\"HIDKeyboardModifierMappingSrc\":0x700000039,\"HIDKeyboardModifierMappingDst\":0x700000029}]}";
+        fakeCenter = [[NSNotificationCenter alloc] init];
         current = hk_decode(restore);
         test_recorder();
         test_options_and_hardware();
         test_failures_and_crash();
         test_distinct_keyboard_maps();
+        test_reordered_keyboard_maps();
         test_unrelated_external_remaps();
         test_bounded_and_latest();
+        test_watch_repair_and_lifecycle();
         // Fast user switching pauses Hyperkey, restores the keyboard map, and avoids re-arming until active.
         current = hk_decode(restore);
         assert(finish(1, apply, restore) == SWITCHBLADE_HYPERKEY_ACTIVE && armed && marked());
@@ -438,6 +804,29 @@ int main(void) {
         assert(pollStatus(1) == SWITCHBLADE_HYPERKEY_READY);
         assert(finish(1, apply, restore) == SWITCHBLADE_HYPERKEY_ACTIVE && armed);
         assert(finish(0, nil, nil) == 0 && [current isEqual:hk_decode(restore)] && !marked());
+        // Latched Caps Lock (e.g. pressed during boot before remap) is cleared when arming Caps Lock
+        // without Quick Press: Caps Lock, preserved when Quick Press is Caps Lock or on other keys,
+        // and not polled on routine health checks.
+        fakeCapsLockOn = true; capsLockGets = capsLockSets = 0;
+        assert(finish(SWITCHBLADE_HYPERKEY_ON | SWITCHBLADE_HYPERKEY_QUICK_CAPS, apply, restore) == SWITCHBLADE_HYPERKEY_ACTIVE);
+        assert(fakeCapsLockOn && capsLockGets == 0 && capsLockSets == 0);
+        assert(finish(SWITCHBLADE_HYPERKEY_ON | SWITCHBLADE_HYPERKEY_QUICK_ESCAPE, nil, nil) == SWITCHBLADE_HYPERKEY_ACTIVE);
+        assert(!fakeCapsLockOn && capsLockGets == 1 && capsLockSets == 1);
+        g_hk_next_check = 0; (void)pollStatus(SWITCHBLADE_HYPERKEY_ON | SWITCHBLADE_HYPERKEY_QUICK_ESCAPE); drain();
+        assert(capsLockGets == 1 && capsLockSets == 1);
+        assert(finish(0, nil, nil) == 0);
+        NSString *rightOnly = @"{\"UserKeyMapping\":[{\"HIDKeyboardModifierMappingSrc\":0x700000039,\"HIDKeyboardModifierMappingDst\":0x700000029},{\"HIDKeyboardModifierMappingSrc\":0x7000000E7,\"HIDKeyboardModifierMappingDst\":0x70000006D}]}";
+        fakeCapsLockOn = true; capsLockGets = capsLockSets = 0;
+        assert(finish(SWITCHBLADE_HYPERKEY_ON | (1uLL << 4), rightOnly, restore) == SWITCHBLADE_HYPERKEY_ACTIVE);
+        assert(fakeCapsLockOn && capsLockGets == 0 && capsLockSets == 0);
+        assert(finish(0, nil, nil) == 0);
+        fakeCapsLockOn = true; capsLockGets = capsLockSets = 0;
+        assert(finish(SWITCHBLADE_HYPERKEY_ON, apply, restore) == SWITCHBLADE_HYPERKEY_ACTIVE);
+        assert(!fakeCapsLockOn && capsLockSets == 1);
+        switchblade_hyperkey_toggle_caps_lock(); drain();
+        assert(fakeCapsLockOn && capsLockSets == 2);
+        assert(finish(0, nil, nil) == 0 && [current isEqual:hk_decode(restore)] && !marked());
+        assert(!g_hk_watch_active && portsCreated == portsDestroyed && liveObjects == 0);
         assert([NSFileManager.defaultManager removeItemAtPath:dir error:nil]);
         puts("hyperkey: simulated HID, tap, child timeout, hotplug and crash recovery passed");
     }

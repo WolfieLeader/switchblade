@@ -6,31 +6,60 @@
 //     tests/watch_mac_test.m -o /tmp/watch_mac_test && /tmp/watch_mac_test
 #include <assert.h>
 #include <stdio.h>
+#include <stdatomic.h>
+#include "switchblade_mac_util.h"
+static _Atomic bool g_fake_dataless_flag = false;
+static bool fake_flags_dataless(uint32_t flags) {
+    return atomic_load(&g_fake_dataless_flag) || g2_flags_dataless(flags);
+}
+#define g2_flags_dataless fake_flags_dataless
 #include "watch_mac.m"
+#undef g2_flags_dataless
 
 uint64_t switchblade_desktop_live_host(uint64_t h) { return h; }
+
+static const uint8_t *g_stub_apps_data = NULL;
+static size_t g_stub_apps_len = 0;
+static uint64_t g_stub_last_cap = 0;
+static uint64_t g_stub_last_ignore = 0;
+static int g_stub_notify_apps = 0;
 
 uint64_t gui2_sys_scan_apps_ex(
     const uint8_t *c, uint64_t cl, uint64_t ig,
     uint8_t *b, uint64_t cap,
     void (*cb)(void *, const uint8_t *, uint32_t), void *ctx
 ) {
-    (void)c; (void)cl; (void)ig; (void)b; (void)cap; (void)cb; (void)ctx;
-    return 0;
+    (void)c; (void)cl; (void)cb; (void)ctx;
+    g_stub_last_cap = cap;
+    g_stub_last_ignore = ig;
+    if (!g_stub_apps_data || g_stub_apps_len == 0 || !b || cap == 0) return 0;
+    size_t n = g2_utf8_floor(g_stub_apps_data, g_stub_apps_len, (size_t)cap);
+    if (n > 0) memcpy(b, g_stub_apps_data, n);
+    return (uint64_t)n;
 }
 
-static void noop_notify(void *ctx, int32_t code) { (void)ctx; (void)code; }
+static void noop_notify(void *ctx, int32_t code) {
+    (void)ctx;
+    if (code == SWITCHBLADE_MENU_APPS_READY) g_stub_notify_apps++;
+}
 
 static WatchState *make_state(void) {
     WatchState *w = calloc(1, sizeof(*w));
     assert(w != NULL);
     w->home_fd = -1;
     w->notify = noop_notify;
+    w->apps_tsv = malloc(WATCH_APPS_TSV_CAP);
+    w->apps_scratch = malloc(WATCH_APPS_TSV_CAP);
     w->files_tsv = malloc(WATCH_FILES_TSV_CAP);
     w->files_scratch = malloc(WATCH_FILES_TSV_CAP);
-    assert(w->files_tsv && w->files_scratch);
+    assert(w->apps_tsv && w->apps_scratch && w->files_tsv && w->files_scratch);
     pthread_mutex_init(&w->pend_mu, NULL);
     atomic_init(&w->shutdown, false);
+    atomic_init(&w->apps_dirty, false);
+    atomic_init(&w->apps_inflight, false);
+    atomic_init(&w->apps_wake_pending, false);
+    atomic_init(&w->apps_ignore_cache, false);
+    atomic_init(&w->apps_wipe_pending, false);
     atomic_init(&w->files_full_rescan, false);
     atomic_init(&w->files_wake_pending, false);
     w->watch_q = dispatch_queue_create("switchblade.test.watch", DISPATCH_QUEUE_SERIAL);
@@ -47,9 +76,12 @@ static void destroy_state(WatchState *w) {
         }
         file_set_clear(w);
     });
+    watch_paths_free(&w->changed);
     watch_paths_free(&w->roots);
     watch_paths_free(&w->raw_roots);
     pthread_mutex_destroy(&w->pend_mu);
+    free(w->apps_tsv);
+    free(w->apps_scratch);
     free(w->files_tsv);
     free(w->files_scratch);
     free(w);
@@ -259,6 +291,234 @@ static void test_symlink_and_case_root_remap(const char *base) {
     destroy_state(w);
 }
 
+typedef struct {
+    int evict_count;
+    int wipe_count;
+    char paths[4][PATH_MAX];
+} EvictLog;
+
+static void record_evict(void *ctx, const uint8_t *path, uint32_t len) {
+    EvictLog *log = (EvictLog *)ctx;
+    if (log->evict_count < 4 && len < PATH_MAX) {
+        memcpy(log->paths[log->evict_count], path, len);
+        log->paths[log->evict_count][len] = '\0';
+    }
+    log->evict_count++;
+}
+
+static void record_wipe(void *ctx) {
+    ((EvictLog *)ctx)->wipe_count++;
+}
+
+static void test_drain_files_evicts_icons(void) {
+    WatchState *w = make_state();
+    EvictLog log = { 0 };
+    w->ctx = &log;
+    w->evict = record_evict;
+    w->wipe = record_wipe;
+    g_watch = w;
+
+    const char *delta = "U\t/tmp/shot1.png\nD\t/tmp/shot2.png\n";
+    memcpy(w->files_tsv, delta, strlen(delta));
+    w->files_len = strlen(delta);
+    uint8_t buf[256];
+    uint64_t n = switchblade_mac_watch_drain_files(1u, buf, sizeof(buf));
+    assert(n == strlen(delta));
+    assert(log.evict_count == 2 && log.wipe_count == 0);
+    assert(strcmp(log.paths[0], "/tmp/shot1.png") == 0);
+    assert(strcmp(log.paths[1], "/tmp/shot2.png") == 0);
+
+    memcpy(w->files_tsv, "F\t\n", 3);
+    w->files_len = 3;
+    n = switchblade_mac_watch_drain_files(1u, buf, sizeof(buf));
+    assert(n == 3 && log.wipe_count == 1);
+
+    g_watch = NULL;
+    destroy_state(w);
+}
+
+static void test_package_leaves_and_dataless_guard(const char *base) {
+    WatchState *w = make_state();
+    watch_add_root(&w->roots, &w->raw_roots, (const uint8_t *)base, strlen(base));
+
+    char ss_leaf[PATH_MAX], ss_inner[PATH_MAX], mn_leaf[PATH_MAX], mn_inner[PATH_MAX];
+    snprintf(ss_leaf, sizeof(ss_leaf), "%s/Demo.screenstudio", base);
+    snprintf(ss_inner, sizeof(ss_inner), "%s/Demo.ScreenStudio/recording.mp4", base);
+    snprintf(mn_leaf, sizeof(mn_leaf), "%s/Plan.mindnode", base);
+    snprintf(mn_inner, sizeof(mn_inner), "%s/Plan.MindNode/contents.xml", base);
+    assert(files_path_allowed(w, ss_leaf, kFSEventStreamEventFlagItemIsDir));
+    assert(!files_path_allowed(w, ss_inner, kFSEventStreamEventFlagItemIsFile));
+    assert(files_path_allowed(w, mn_leaf, kFSEventStreamEventFlagItemIsDir));
+    assert(!files_path_allowed(w, mn_inner, kFSEventStreamEventFlagItemIsFile));
+
+    assert(g2_flags_dataless(SF_DATALESS));
+    assert(g2_flags_dataless(SF_DATALESS | UF_COMPRESSED));
+    assert(!g2_flags_dataless(UF_COMPRESSED));
+    assert(!g2_flags_dataless(0u));
+    assert(!g2_path_is_dataless(NULL));
+    assert(!g2_path_is_dataless(""));
+    assert(!g2_path_is_dataless(base));
+    assert(!g2_path_bytes_dataless((const uint8_t *)base, strlen(base)));
+
+    int proc_before = getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_PROCESS);
+    int orig = getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD);
+    assert(orig >= 0);
+    const int policies[] = {
+        IOPOL_MATERIALIZE_DATALESS_FILES_DEFAULT,
+        IOPOL_MATERIALIZE_DATALESS_FILES_ON,
+        IOPOL_MATERIALIZE_DATALESS_FILES_OFF,
+    };
+    for (size_t i = 0; i < sizeof(policies) / sizeof(policies[0]); i++) {
+        assert(setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, policies[i]) == 0);
+        G2DatalessGuard g = g2_dataless_enter();
+        assert(getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD) ==
+               IOPOL_MATERIALIZE_DATALESS_FILES_OFF);
+        assert(getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_PROCESS) == proc_before);
+        errno = EDEADLK;
+        g2_dataless_leave(g);
+        assert(errno == EDEADLK);
+        assert(getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD) == policies[i]);
+        assert(getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_PROCESS) == proc_before);
+    }
+    assert(setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, orig) == 0);
+
+    // watch_files_flush restores the caller thread's dataless policy on exit.
+    char note[PATH_MAX];
+    snprintf(note, sizeof(note), "%s/plain.txt", base);
+    touch_file(note, 0600);
+    const char *note_p = note;
+    dispatch_sync(w->watch_q, ^{
+        int q_orig = getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD);
+        assert(setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD,
+                              IOPOL_MATERIALIZE_DATALESS_FILES_ON) == 0);
+        w->files_len = 0;
+        assert(file_set_add(w, note_p, strlen(note_p)));
+        watch_files_flush(w);
+        assert(getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD) ==
+               IOPOL_MATERIALIZE_DATALESS_FILES_ON);
+        assert(setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, q_orig) == 0);
+    });
+    assert(tsv_has_row(w, 'U', note));
+
+    // An SF_DATALESS directory emits a leaf-only 'L' row so the indexer never descends into it.
+    char cloud_dir[PATH_MAX];
+    snprintf(cloud_dir, sizeof(cloud_dir), "%s/Offloaded", base);
+    assert(mkdir(cloud_dir, 0700) == 0);
+    const char *cloud_batch[] = { cloud_dir, note };
+    atomic_store(&g_fake_dataless_flag, true);
+    flush_paths(w, cloud_batch, 2u);
+    atomic_store(&g_fake_dataless_flag, false);
+    assert(tsv_has_row(w, 'L', cloud_dir));
+    assert(tsv_has_row(w, 'U', note));
+    destroy_state(w);
+}
+
+static uint8_t *make_fake_apps_tsv(size_t rows, size_t *out_len) {
+    const size_t row_max = 256u;
+    size_t cap = rows * row_max + 1u;
+    uint8_t *buf = malloc(cap);
+    assert(buf != NULL);
+    size_t used = 0;
+    for (size_t i = 0; i < rows; i++) {
+        int n = snprintf(
+            (char *)buf + used, cap - used,
+            "/Applications/Sample Tool %04zu.app\t/Applications/Sample Tool %04zu.app\t"
+            "/Applications\tcom.example.sample%04zu\tSample Tool %04zu\t\t"
+            "alpha beta gamma delta epsilon zeta eta theta\t3\t1\t0\t1700000000\n",
+            i, i, i, i
+        );
+        assert(n > 0 && (size_t)n < cap - used);
+        used += (size_t)n;
+    }
+    *out_len = used;
+    return buf;
+}
+
+static size_t count_newlines(const uint8_t *buf, size_t len) {
+    size_t count = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (buf[i] == '\n') count++;
+    }
+    return count;
+}
+
+static void test_apps_scan_capacity_and_drain(void) {
+    // Matches HostReadOp.ScanApps / WatchDrainApps in src/host/host_surface.blood.
+    const size_t host_cap = 1048576u;
+    assert(WATCH_APPS_TSV_CAP == host_cap);
+
+    WatchState *w = make_state();
+    snprintf(w->cache, sizeof(w->cache), "/private/tmp/unused-catalog.tsv");
+    g_watch = w;
+
+    uint8_t *out = malloc(host_cap);
+    assert(out != NULL);
+
+    // Control (< 256 KiB) and large catalog (> 256 KiB, < 1 MiB) must both drain intact
+    // for normal watched refreshes and cache-bypassing reloads.
+    const size_t counts[] = { 100u, 2000u, 5000u };
+    for (size_t ci = 0; ci < sizeof(counts) / sizeof(counts[0]); ci++) {
+        size_t rows = counts[ci];
+        size_t len = 0;
+        uint8_t *tsv = make_fake_apps_tsv(rows, &len);
+        if (rows == 100u) assert(len < 262144u);
+        if (rows == 2000u) assert(len > 262144u && len < host_cap);
+        if (rows == 5000u) assert(len > 786432u && len <= host_cap);
+
+        g_stub_apps_data = tsv;
+        g_stub_apps_len = len;
+        for (int ignore = 0; ignore <= 1; ignore++) {
+            g_stub_last_cap = 0;
+            g_stub_last_ignore = 99u;
+            g_stub_notify_apps = 0;
+            atomic_store(&w->apps_ignore_cache, ignore != 0);
+            atomic_store(&w->apps_dirty, true);
+            watch_apps_scan_loop(w);
+
+            assert(g_stub_last_cap == host_cap);
+            assert(g_stub_last_ignore == (uint64_t)ignore);
+            assert(g_stub_notify_apps == 1);
+
+            uint64_t drained = switchblade_mac_watch_drain_apps(1u, out, host_cap);
+            assert(drained == (uint64_t)len);
+            assert(out[drained - 1] == '\n');
+            assert(count_newlines(out, (size_t)drained) == rows);
+            assert(memcmp(out, tsv, len) == 0);
+            assert(switchblade_mac_watch_drain_apps(1u, out, host_cap) == 0u);
+        }
+        free(tsv);
+    }
+
+    // Over-capacity snapshot (> 1 MiB): drain must trim any partial trailing row to '\n'.
+    size_t over_len = 0;
+    uint8_t *over = make_fake_apps_tsv(7000u, &over_len);
+    assert(over_len > host_cap);
+    assert(over[host_cap - 1u] != '\n');
+    g_stub_apps_data = over;
+    g_stub_apps_len = over_len;
+    atomic_store(&w->apps_dirty, true);
+    watch_apps_scan_loop(w);
+    uint64_t drained = switchblade_mac_watch_drain_apps(1u, out, host_cap);
+    assert(drained > 0u && drained < host_cap);
+    assert(out[drained - 1u] == '\n');
+    assert(memcmp(out, over, (size_t)drained) == 0);
+    assert(memchr(over + drained, '\n', host_cap - (size_t)drained) == NULL);
+
+    // Smaller caller buffer also trims cleanly on a row boundary.
+    atomic_store(&w->apps_dirty, true);
+    watch_apps_scan_loop(w);
+    uint64_t small = switchblade_mac_watch_drain_apps(1u, out, 500u);
+    assert(small > 0u && small <= 500u && out[small - 1u] == '\n');
+    assert(memcmp(out, over, (size_t)small) == 0);
+
+    g_stub_apps_data = NULL;
+    g_stub_apps_len = 0;
+    free(over);
+    free(out);
+    g_watch = NULL;
+    destroy_state(w);
+}
+
 int main(void) {
     char tmpl[] = "/private/tmp/sb_watch_mac_test.XXXXXX";
     char *base = mkdtemp(tmpl);
@@ -266,6 +526,9 @@ int main(void) {
     test_dropped_events(base);
     test_case_only_rename(base);
     test_symlink_and_case_root_remap(base);
+    test_drain_files_evicts_icons();
+    test_package_leaves_and_dataless_guard(base);
+    test_apps_scan_capacity_and_drain();
     [NSFileManager.defaultManager removeItemAtPath:@(base) error:nil];
     printf("watch_mac_test: ok\n");
     return 0;

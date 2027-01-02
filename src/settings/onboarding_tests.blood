@@ -444,11 +444,13 @@ pub layer OnbPanelSpy: Panel needs { OnbPanelSpyControl } {
     fn set_visible(host: HostHandle, visible: bool) { let _ = host; OnbPanelSpyControl.record_visible(visible) }
     fn set_window_level(host: HostHandle, level: ui.WindowLevel) -> bool { let _ = host; OnbPanelSpyControl.record_level(level); true }
     fn set_height(host: HostHandle, h_pt: u64, sync_tx: bool) { let _ = host; let _ = h_pt; let _ = sync_tx }
+    fn set_resizable(host: HostHandle, enabled: bool) { let _ = host; let _ = enabled }
     fn poll(host: HostHandle, wait_ms: u64, mut ev_buf: [ui.HostEvent]) -> u64 { let _ = host; let _ = wait_ms; let _ = ev_buf.len(); 0 }
     fn should_suppress_blur(host: HostHandle) -> bool { let _ = host; false }
     fn has_key_focus(host: HostHandle) -> bool { let _ = host; OnbPanelSpyControl.key_focus() }
     fn reassert_key(host: HostHandle) -> bool { let _ = host; true }
     fn start_drag(host: HostHandle) -> bool { let _ = host; OnbPanelSpyControl.record_drag(); true }
+    fn start_file_drag(host: HostHandle, path: str) -> bool { let _ = host; let _ = path; false }
     fn reset_position(host: HostHandle) -> bool { let _ = host; OnbPanelSpyControl.record_reset(); true }
     fn present_icons(host: HostHandle, mut fb: ui.FrameBuffers, mut icons: Vec<ui.IconRun>, mut text: std.bytes.Bytes, flags: u64) {
         let _ = host; let _ = fb.quads.len(); let _ = icons.len(); let _ = text.len(); let _ = flags
@@ -457,8 +459,9 @@ pub layer OnbPanelSpy: Panel needs { OnbPanelSpyControl } {
     fn render_screenshot(host: HostHandle, mut fb: ui.FrameBuffers, mut icons: Vec<ui.IconRun>, mut text: std.bytes.Bytes, path: str) -> bool {
         let _ = host; let _ = fb.quads.len(); let _ = icons.len(); let _ = text.len(); let _ = path; false
     }
-    fn sync_glass(host: HostHandle, g: GlassConfig, slots: GlassSlots) { let _ = host; let _ = g; let _ = slots.saved.len() }
+    fn sync_glass(host: HostHandle, g: GlassConfig, slots: GlassSlots) -> bool { let _ = host; let _ = g; let _ = slots.presets.len(); true }
     fn read_glass(host: HostHandle, fallback: GlassConfig) -> GlassConfig { let _ = host; fallback }
+    fn read_glass_preset_name(host: HostHandle) -> str { let _ = host; "" }
     fn toggle_knobs(host: HostHandle, mode: u64) -> bool { let _ = host; let _ = mode; false }
     fn origin(host: HostHandle) -> Option<(f32, f32)> { let _ = host; .None }
     fn set_origin(host: HostHandle, x: f32, y: f32) -> bool { let _ = host; let _ = x; let _ = y; false }
@@ -475,6 +478,7 @@ pub layer OnbPanelSpy: Panel needs { OnbPanelSpyControl } {
     }
     fn upload_image(host: HostHandle, id: u64, rgba: [u8], w: u64, h: u64) -> u64 { let _ = host; let _ = id; let _ = rgba.len(); let _ = w; let _ = h; 0 }
     fn release_image(host: HostHandle, id: u64) { let _ = host; let _ = id }
+    fn peek_thumb(_host: HostHandle, _req: ThumbReq, _spec: str) -> bool { false }
     fn app_icon_path(slug: str) -> str { let _ = slug; "" }
 }
 
@@ -528,7 +532,7 @@ test "onboarding uses normal window level, stays open on blur, and restores pane
     }
 }
 
-test "onboarding drags on empty background and keeps controls interactive" {
+test "onboarding drags only in the panel drag band and keeps controls interactive" {
     provide { std.sys.Host, OnbPanelSpyStore, AppTest } {
         provide { OnbPanelSpy } {
             let host = HostHandle { raw: 1 }
@@ -537,43 +541,49 @@ test "onboarding drags on empty background and keeps controls interactive" {
             st.platform = Platform.Windows
             st.visible = true
 
-            // Header background and left artwork stage start a window drag.
-            app_handle_mouse_down(mut st, mut vs, host, 20.0, 20.0, 0, 100)
+            // Empty header drag band starts a drag; corners, stage, and margins near Skip/Continue do not.
+            app_handle_mouse_down(mut st, mut vs, host, 120.0, 20.0, 0, 100)
+            assert OnbPanelSpyControl.drags() == 1
             let (gx, gy) = onb_test_center(onb_stage_rect())
+            let (sx, sy) = onb_test_center(onb_skip_rect())
+            app_handle_mouse_down(mut st, mut vs, host, 20.0, 20.0, 0, 150)
             app_handle_mouse_down(mut st, mut vs, host, gx, gy, 0, 200)
-            assert OnbPanelSpyControl.drags() == 2
+            app_handle_mouse_down(mut st, mut vs, host, sx - 40.0, sy, 0, 220)
+            app_handle_mouse_down(mut st, mut vs, host, 600.0, PANEL_H - FOOTER_H * 0.5, 0, 240)
+            assert st.mode is ViewMode.Onboarding && st.onboarding.ix == 0 && OnbPanelSpyControl.drags() == 1
 
             // Hotkey option and step dot do not drag.
             let (hx, hy) = onb_test_center(onb_hotkey_rect(0))
             app_handle_mouse_down(mut st, mut vs, host, hx, hy, 0, 300)
             let (dx, dy) = onb_test_center(onb_dot_rect(1, 3))
             app_handle_mouse_down(mut st, mut vs, host, dx, dy, 0, 400)
-            assert st.onb_step() is OnbStep.TryIt && OnbPanelSpyControl.drags() == 2
+            assert st.onb_step() is OnbStep.TryIt && OnbPanelSpyControl.drags() == 1
 
-            // Try-it field and chip do not drag; empty stage still does.
+            // Try-it field, chip, and empty stage do not drag; header drag band still does.
             let (fx, fy) = onb_test_center(onb_field_rect())
             app_handle_mouse_down(mut st, mut vs, host, fx, fy, 0, 500)
             let chips = onb_chip_rects()
             let (cx, cy) = onb_test_center(chips[1])
             app_handle_mouse_down(mut st, mut vs, host, cx, cy, 0, 600)
-            assert st.onboarding.query == onb_sample(1) && OnbPanelSpyControl.drags() == 2
             app_handle_mouse_down(mut st, mut vs, host, gx, gy, 0, 700)
-            assert OnbPanelSpyControl.drags() == 3
+            assert st.onboarding.query == onb_sample(1) && OnbPanelSpyControl.drags() == 1
+            app_handle_mouse_down(mut st, mut vs, host, 120.0, 20.0, 0, 750)
+            assert OnbPanelSpyControl.drags() == 2
 
-            // Personalize swatch does not drag; empty background does.
+            // Personalize swatch and empty stage do not drag; header drag band does.
             app_onboarding_go(mut st, 2)
             assert st.onb_step() is OnbStep.Personalize
             let (wx, wy) = onb_test_center(onb_swatch_rect(1))
             app_handle_mouse_down(mut st, mut vs, host, wx, wy, 0, 800)
+            app_handle_mouse_down(mut st, mut vs, host, gx, gy, 0, 850)
+            assert OnbPanelSpyControl.drags() == 2
+            app_handle_mouse_down(mut st, mut vs, host, 120.0, 20.0, 0, 900)
             assert OnbPanelSpyControl.drags() == 3
-            app_handle_mouse_down(mut st, mut vs, host, gx, gy, 0, 900)
-            assert OnbPanelSpyControl.drags() == 4
 
             // Skip button on an earlier step exits without dragging.
             app_onboarding_go(mut st, 0)
-            let (sx, sy) = onb_test_center(onb_skip_rect())
             app_handle_mouse_down(mut st, mut vs, host, sx, sy, 0, 1000)
-            assert st.mode is ViewMode.Root && OnbPanelSpyControl.drags() == 4
+            assert st.mode is ViewMode.Root && OnbPanelSpyControl.drags() == 3
         }
     }
 }
@@ -688,7 +698,7 @@ pub layer OnbIconSpy: System needs { OnbIconSpyControl } {
     fn dismiss_notifications() -> DismissNotifOutcome { DismissNotifOutcome.Dismissed { count: 0 } }
     fn login_item_status() -> LoginItemStatus { LoginItemStatus.Off }
     fn login_item_set(enable: bool) -> LoginItemStatus { if enable { LoginItemStatus.On } else { LoginItemStatus.Off } }
-    fn windows_session_action(action: SystemAction) -> bool { windows_session_op(action) is .Some }
+    fn session_action(action: SystemAction) -> bool { windows_session_op(action) is .Some }
     fn is_dark() -> bool { true }
     fn tz_offset_s() -> i64 { 0 }
     fn weather_locale() -> str { "" }
@@ -700,7 +710,7 @@ pub layer OnbIconSpy: System needs { OnbIconSpyControl } {
     fn sysmon_read(host: HostHandle) -> str { let _ = host; "" }
     fn list_processes_raw(host: HostHandle) -> str { let _ = host; "" }
     fn kill_process(host: HostHandle, pid: u32, force: bool) -> bool { let _ = host; let _ = pid; let _ = force; true }
-    fn storage_scan(host: HostHandle, path: str) -> u64 { let _ = host; let _ = path; 0 }
+    fn storage_scan(host: HostHandle, path: str, refresh: bool) -> u64 { let _ = host; let _ = path; let _ = refresh; 0 }
     fn storage_read(host: HostHandle) -> str { let _ = host; "" }
     fn storage_trash(host: HostHandle, records: str) -> u64 { let _ = host; let _ = records; 0 }
     fn uninstall_scan(host: HostHandle, app_path: str) -> u64 { let _ = host; let _ = app_path; 0 }
@@ -719,18 +729,65 @@ test "app_settings_set_app_icon skips host apply when normalized icon is unchang
             app_settings_set_app_icon(mut st, host, "vamp", 100)
             app_settings_set_app_icon(mut st, host, " VAMP ", 200)
             assert OnbIconSpyControl.applied().is_empty()
-            assert st.overlay.toast == "App Icon · Vamp"
+            assert st.overlay.toast == "Dock Icon · Vamp"
 
             app_settings_set_app_icon(mut st, host, "velvet", 300)
             assert OnbIconSpyControl.applied() == ["velvet"]
             assert st.overrides.app_icon == "velvet"
-            assert st.overlay.toast == "App Icon · Velvet"
+            assert st.overlay.toast == "Dock Icon · Velvet"
 
             app_settings_set_app_icon(mut st, host, "velvet", 400)
             assert OnbIconSpyControl.applied() == ["velvet"]
 
             app_toggle_app_icon_blood(mut st, host, 500)
             assert OnbIconSpyControl.applied() == ["velvet", "velvet-blood"]
+        }
+    }
+}
+
+test "background first run opens onboarding on first summon and starts watcher on any exit (#1450)" {
+    let t0: u64 = 100_000_000_000
+    assert summon_resume_mode(ViewMode.Onboarding, false, 0, t0) is ViewMode.Onboarding
+    assert summon_resume_mode(ViewMode.Onboarding, true, 0, t0) is ViewMode.Root
+    assert summon_resume_mode(ViewMode.Onboarding, false, t0, t0 + SUMMON_GRACE_ONBOARDING_NS) is ViewMode.Onboarding
+    assert summon_resume_mode(ViewMode.Onboarding, false, t0, t0 + SUMMON_GRACE_ONBOARDING_NS + 1) is ViewMode.Root
+    assert summon_resume_mode(ViewMode.Onboarding, false, t0, t0 - 1) is ViewMode.Root
+
+    provide { std.sys.Host, AppTest } {
+        provide { OnbWatchApps, std.sim.SimClockStore, std.sim.SimClock } {
+            let host = HostHandle { raw: 0 }
+            std.sim.ClockCtrl.set_mono(t0)
+
+            // Started with --background: never hidden yet (last_hidden_ns == 0).
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Onboarding, false)
+            st.demo = false
+            st.headless = false
+            st.visible = false
+            st.rt.idx_stale = true
+            assert st.panel.last_hidden_ns == 0 && !st.rt.watching
+            app_summon(mut st, mut vs, host, std.sys.Clock.now())
+            assert st.visible && st.mode is ViewMode.Onboarding && !st.rt.watching && !app_file_scan_due(st)
+
+            // Leaving onboarding via an expired grace window still starts the deferred watcher.
+            app_hide(mut st, host)
+            std.sim.ClockCtrl.advance(SUMMON_GRACE_ONBOARDING_NS + 1)
+            app_summon(mut st, mut vs, host, std.sys.Clock.now())
+            assert st.mode is ViewMode.Root && st.rt.watching
+
+            // Leaving onboarding directly to another mode also starts the watcher (live only).
+            let skip_vs = LauncherViewState.new()
+            let skip = test_launcher(ViewMode.Onboarding, false)
+            skip.demo = false
+            skip.headless = false
+            app_enter_mode(mut skip, mut skip_vs, host, ViewMode.Settings)
+            assert skip.mode is ViewMode.Settings && skip.rt.watching
+
+            let demo_vs = LauncherViewState.new()
+            let demo = test_launcher(ViewMode.Onboarding, true)
+            demo.demo = true
+            app_enter_mode(mut demo, mut demo_vs, host, ViewMode.Root)
+            assert !demo.rt.watching
         }
     }
 }

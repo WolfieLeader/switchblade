@@ -63,6 +63,7 @@ static void on_watch_wipe_icons(void *ctx) {
     SwitchbladeDesktop *d = (SwitchbladeDesktop *)ctx;
     if (!d || desktop_current() != d || d->host == 0) return;
     (void)blood_ui_evict_icon(d->host, NULL, 0);
+    if (d->thumbs) (void)switchblade_thumbs_evict(d->thumbs, NULL, 0);
 }
 
 uint64_t switchblade_mac_watch_start(
@@ -558,7 +559,13 @@ uint64_t switchblade_mac_open_url(const uint8_t *url, uint64_t url_len) {
                       [scheme isEqualToString:@"blob"] ||
                       [scheme isEqualToString:@"about"];
         if (denied) return 0;
-        return [[NSWorkspace sharedWorkspace] openURL:u] ? 1uLL : 0uLL;
+        NSWorkspace *ws = [NSWorkspace sharedWorkspace];
+        // Return 0 without calling openURL: when no app handles opencode:// so macOS
+        // does not show its "no application set to open the URL" dialog (#1169).
+        if ([scheme isEqualToString:@"opencode"] && ![ws URLForApplicationToOpenURL:u]) {
+            return 0;
+        }
+        return [ws openURL:u] ? 1uLL : 0uLL;
     }
 }
 

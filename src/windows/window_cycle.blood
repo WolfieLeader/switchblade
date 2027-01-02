@@ -67,6 +67,95 @@ priv fn win_move_to_edge(cur: ui.Rect, vis: ui.Rect, cmd: WinCommand, gap: f32) 
     }
 }
 
+/// Shared visible rect on the movement axis for an edge move of `cur` anchored on `displays[idx]`.
+/// When `cur` spans contiguous offset displays on the cross axis, tightens the movement axis to
+/// their common visible band so moving to an edge keeps `cur`'s full size out of empty corners.
+@budget(max_heap_allocs: 0)
+priv fn win_edge_bounds(displays: Vec<WinDisplay>, idx: u64, cur: ui.Rect, cmd: WinCommand) -> ui.Rect {
+    let vis = displays[idx].visible
+    if displays.len() <= 1 { return vis }
+    let base_frame = displays[idx].frame
+    if cmd is WinCommand.MoveToTopEdge | WinCommand.MoveToBottomEdge {
+        if cur.x >= vis.x && cur.right() <= vis.right() { return vis }
+        let oy0 = std.num.max(cur.y, vis.y)
+        let oy1 = std.num.min(cur.bottom(), vis.bottom())
+        let (ry0, ry1) = if oy1 > oy0 { (oy0, oy1) } else { (vis.y, vis.bottom()) }
+        let fx_lo = base_frame.x
+        let fx_hi = base_frame.right()
+        let y_lo = vis.y
+        let y_hi = vis.bottom()
+        let grew = true
+        while grew {
+            grew = false
+            for d in displays {
+                let dv = d.visible
+                if std.num.min(cur.right(), dv.right()) <= std.num.max(cur.x, dv.x) { continue }
+                if std.num.min(ry1, dv.bottom()) <= std.num.max(ry0, dv.y) { continue }
+                if std.num.min(y_hi, dv.bottom()) <= std.num.max(y_lo, dv.y) { continue }
+                let df = d.frame
+                if df.x > fx_hi + 1.0 || df.right() < fx_lo - 1.0 { continue }
+                if df.x < fx_lo || df.right() > fx_hi || dv.y > y_lo || dv.bottom() < y_hi {
+                    fx_lo = std.num.min(fx_lo, df.x)
+                    fx_hi = std.num.max(fx_hi, df.right())
+                    y_lo = std.num.max(y_lo, dv.y)
+                    y_hi = std.num.min(y_hi, dv.bottom())
+                    grew = true
+                }
+            }
+        }
+        return ui.Rect { x: vis.x, y: y_lo, w: vis.w, h: ui.nonneg_f32(y_hi - y_lo) }
+    }
+    if cur.y >= vis.y && cur.bottom() <= vis.bottom() { return vis }
+    let ox0 = std.num.max(cur.x, vis.x)
+    let ox1 = std.num.min(cur.right(), vis.right())
+    let (rx0, rx1) = if ox1 > ox0 { (ox0, ox1) } else { (vis.x, vis.right()) }
+    let fy_lo = base_frame.y
+    let fy_hi = base_frame.bottom()
+    let x_lo = vis.x
+    let x_hi = vis.right()
+    let grew = true
+    while grew {
+        grew = false
+        for d in displays {
+            let dv = d.visible
+            if std.num.min(cur.bottom(), dv.bottom()) <= std.num.max(cur.y, dv.y) { continue }
+            if std.num.min(rx1, dv.right()) <= std.num.max(rx0, dv.x) { continue }
+            if std.num.min(x_hi, dv.right()) <= std.num.max(x_lo, dv.x) { continue }
+            let df = d.frame
+            if df.y > fy_hi + 1.0 || df.bottom() < fy_lo - 1.0 { continue }
+            if df.y < fy_lo || df.bottom() > fy_hi || dv.x > x_lo || dv.right() < x_hi {
+                fy_lo = std.num.min(fy_lo, df.y)
+                fy_hi = std.num.max(fy_hi, df.bottom())
+                x_lo = std.num.max(x_lo, dv.x)
+                x_hi = std.num.min(x_hi, dv.right())
+                grew = true
+            }
+        }
+    }
+    ui.Rect { x: x_lo, y: vis.y, w: ui.nonneg_f32(x_hi - x_lo), h: vis.h }
+}
+
+/// Center `cur` on `displays[idx]` without resizing. When `cur` is wider or taller than that
+/// display and spans contiguous offset displays, clamps the cross axis into their shared visible
+/// band so the centered frame stays on the spanned displays instead of shrinking at the seam.
+@budget(max_heap_allocs: 0)
+priv fn win_center_rect(displays: Vec<WinDisplay>, idx: u64, cur: ui.Rect) -> ui.Rect {
+    let vis = displays[idx].visible
+    let x = (vis.x + (vis.w - cur.w) * 0.5).round()
+    let y = (vis.y + (vis.h - cur.h) * 0.5).round()
+    if displays.len() > 1 {
+        if cur.w > vis.w {
+            let yb = win_edge_bounds(displays, idx, cur, WinCommand.MoveToTopEdge)
+            y = std.num.clamp(y, yb.y, std.num.max(yb.y, yb.bottom() - cur.h)).round()
+        }
+        if cur.h > vis.h {
+            let xb = win_edge_bounds(displays, idx, cur, WinCommand.MoveToLeftEdge)
+            x = std.num.clamp(x, xb.x, std.num.max(xb.x, xb.right() - cur.w)).round()
+        }
+    }
+    ui.Rect { x, y, w: cur.w, h: cur.h }
+}
+
 /// Visible bounds for a move-without-resize or Restore of `r` anchored on `displays[idx]`.
 /// Starts at that display's visible rect and expands each axis independently across contiguous
 /// displays (touching or overlapping in `frame`) whose visible rect overlaps `r` on the other axis,
@@ -185,6 +274,60 @@ priv fn win_on_half_slot(cur: ui.Rect, half: ui.Rect, cmd: WinCommand, tol: f32,
     }
 }
 
+/// Nearest display strictly above (`above == true`) or below `displays[cur]` in Y-down coordinates
+/// whose frame overlaps `displays[cur]` horizontally. Does not wrap; returns `.None` when no
+/// display lies in that direction (such as side-by-side or diagonal monitors).
+@budget(max_heap_allocs: 0)
+priv fn win_display_vertical_neighbor(displays: Vec<WinDisplay>, cur: u64, above: bool) -> Option<u64> {
+    let n = displays.len()
+    if n <= 1 || cur >= n { return Option<u64>.None }
+    let base = displays[cur].frame
+    let base_cx = base.x + base.w * 0.5
+    let best: u64 = n
+    let best_gap: f32 = 0.0
+    let best_overlap: f32 = 0.0
+    let best_dx: f32 = 0.0
+    for i: u64 in 0..n {
+        if i == cur { continue }
+        let d = displays[i].frame
+        let in_dir = if above {
+            d.bottom() <= base.y + 1.0 && d.y < base.y
+        } else {
+            d.y >= base.bottom() - 1.0 && d.bottom() > base.bottom()
+        }
+        if !in_dir { continue }
+        let overlap = std.num.min(base.right(), d.right()) - std.num.max(base.x, d.x)
+        if overlap <= 0.0 { continue }
+        let vgap = ui.nonneg_f32(if above { base.y - d.bottom() } else { d.y - base.bottom() })
+        let dx = ((d.x + d.w * 0.5) - base_cx).abs()
+        let better = if best == n {
+            true
+        } else if (vgap - best_gap).abs() > 1.0 {
+            vgap < best_gap
+        } else if (overlap - best_overlap).abs() > 1.0 {
+            overlap > best_overlap
+        } else {
+            dx < best_dx
+        }
+        if better {
+            best = i
+            best_gap = vgap
+            best_overlap = overlap
+            best_dx = dx
+        }
+    }
+    if best < n { Option<u64>.Some(best) } else { Option<u64>.None }
+}
+
+/// Whether cur already fills the display's maximized slot, absorbing cell-grid rounding up to
+/// `snap_tol` when immediately repeating Maximize on the same window.
+@budget(max_heap_allocs: 0)
+priv fn win_on_max_slot(cur: ui.Rect, full: ui.Rect, tol: f32, snap_tol: f32, repeated: bool) -> bool {
+    if win_rects_close(cur, full, tol) { return true }
+    repeated && (cur.x - full.x).abs() <= tol && (cur.y - full.y).abs() <= tol
+        && (cur.w - full.w).abs() <= snap_tol && (cur.h - full.h).abs() <= snap_tol
+}
+
 /// Resolve the destination (display index, half command) when cycling half-slots across displays.
 @budget(max_heap_allocs: 0)
 priv fn win_half_next_display_slot(displays: Vec<WinDisplay>, cur_idx: u64, cmd: WinCommand) -> (u64, WinCommand) {
@@ -195,5 +338,47 @@ priv fn win_half_next_display_slot(displays: Vec<WinDisplay>, cur_idx: u64, cmd:
         WinCommand.RightHalf => ((cur_idx + 1) % n, WinCommand.LeftHalf)
         WinCommand.TopHalf => (win_display_step_y(displays, cur_idx, false), WinCommand.BottomHalf)
         _ => (win_display_step_y(displays, cur_idx, true), WinCommand.TopHalf)
+    }
+}
+
+/// Target-window capability required by a `WinCommand` on macOS so focused dialogs, sheets, and
+/// drawers never fall through to a window behind them.
+@derive(Eq, Copy)
+pub enum WinTargetKind {
+    /// Pure moves (Center, nudges, edge moves, display moves) and Restore: accepts an independent
+    /// movable dialog while preserving fixed sizes.
+    Move,
+    /// Tiling and resizing: focused dialogs must also expose a writable size.
+    Resize,
+    /// Toggle Fullscreen: focused dialogs must explicitly expose a writable fullscreen attribute.
+    Fullscreen,
+}
+
+/// Classify every `WinCommand` by the macOS target capability it requires (exhaustive over all 50).
+@budget(max_heap_allocs: 0)
+priv fn win_command_target_kind(cmd: WinCommand) -> WinTargetKind {
+    match cmd {
+        WinCommand.Center
+            | WinCommand.MoveUp | WinCommand.MoveDown | WinCommand.MoveLeft | WinCommand.MoveRight
+            | WinCommand.MoveToLeftEdge | WinCommand.MoveToRightEdge
+            | WinCommand.MoveToTopEdge | WinCommand.MoveToBottomEdge
+            | WinCommand.NextDisplay | WinCommand.PreviousDisplay
+            | WinCommand.DisplayAbove | WinCommand.DisplayBelow
+            | WinCommand.Restore => WinTargetKind.Move
+        WinCommand.ToggleFullscreen => WinTargetKind.Fullscreen
+        WinCommand.LeftHalf | WinCommand.RightHalf | WinCommand.TopHalf
+            | WinCommand.BottomHalf | WinCommand.CenterHalf
+            | WinCommand.FirstThird | WinCommand.CenterThird | WinCommand.LastThird
+            | WinCommand.FirstTwoThirds | WinCommand.CenterTwoThirds | WinCommand.LastTwoThirds
+            | WinCommand.FirstFourth | WinCommand.SecondFourth
+            | WinCommand.ThirdFourth | WinCommand.LastFourth
+            | WinCommand.FirstThreeFourths | WinCommand.CenterThreeFourths | WinCommand.LastThreeFourths
+            | WinCommand.TopLeftSixth | WinCommand.TopCenterSixth | WinCommand.TopRightSixth
+            | WinCommand.BottomLeftSixth | WinCommand.BottomCenterSixth | WinCommand.BottomRightSixth
+            | WinCommand.TopLeftQuarter | WinCommand.TopRightQuarter
+            | WinCommand.BottomLeftQuarter | WinCommand.BottomRightQuarter
+            | WinCommand.Maximize | WinCommand.AlmostMaximize
+            | WinCommand.MaximizeWidth | WinCommand.MaximizeHeight
+            | WinCommand.ReasonableSize | WinCommand.MakeLarger | WinCommand.MakeSmaller => WinTargetKind.Resize
     }
 }
